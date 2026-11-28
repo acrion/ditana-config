@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import ast
+import configparser
 import contextlib
 import ctypes
 import difflib
@@ -4849,14 +4850,19 @@ if no_extract_errors:
     errors = True
 
 # ---------------------------------------------------------------------------
-# Where xdg-desktop-portal routes each interface under niri, COSMIC, and XFCE.
+# Where xdg-desktop-portal routes each interface under niri, COSMIC, XFCE, and
+# Wayfire.
 #
 # niri gets ScreenCast and Screenshot exclusively from
 # xdg-desktop-portal-gnome, and install-niri installs it. The
 # niri-portals.conf that Ditana ships in /etc/xdg/xdg-desktop-portal/ hands
 # FileChooser to xdg-desktop-portal-gtk, and xdg-desktop-portal reads this
 # configuration on top of niri's own file located in
-# /usr/share/xdg-desktop-portal/. The checks start the real xdg-desktop-portal
+# /usr/share/xdg-desktop-portal/. The wayfire-portals.conf that Ditana
+# provides alongside it hands the interfaces under Wayfire to wlr, gtk, and
+# gnome-keyring, or to no portal at all, whereas the * in Wayfire's own file
+# would hand them to cosmic and gnome; only Settings continues to reach cosmic
+# and gnome as well, following gtk. The checks start the real xdg-desktop-portal
 # with the portals installed here and read where it routes each interface.
 # ---------------------------------------------------------------------------
 
@@ -4873,9 +4879,12 @@ PORTAL_PREREQUISITES = (
     (f'{PORTAL_DATA_DIR}/portals/gnome.portal', 'xdg-desktop-portal-gnome'),
     (f'{PORTAL_DATA_DIR}/portals/gtk.portal', 'xdg-desktop-portal-gtk'),
     (f'{PORTAL_DATA_DIR}/portals/cosmic.portal', 'xdg-desktop-portal-cosmic'),
+    (f'{PORTAL_DATA_DIR}/portals/wlr.portal', 'xdg-desktop-portal-wlr'),
+    (f'{PORTAL_DATA_DIR}/portals/gnome-keyring.portal', 'gnome-keyring'),
     (f'{PORTAL_DATA_DIR}/niri-portals.conf', 'niri'),
     (f'{PORTAL_DATA_DIR}/cosmic-portals.conf', 'xdg-desktop-portal-cosmic'),
     (f'{PORTAL_DATA_DIR}/xfce-portals.conf', 'xfce4-session'),
+    (f'{PORTAL_DATA_DIR}/wayfire-portals.conf', 'wayfire'),
 )
 
 # The packages installed by install-niri for screen sharing, and the
@@ -4887,13 +4896,37 @@ NIRI_PORTAL_PACKAGES = ('xdg-desktop-portal-gnome', 'wireplumber')
 NAUTILUS_NO_EXTRACT = ('usr/share/dbus-1/services/org.freedesktop.FileManager1.service',
                        'usr/share/applications/org.gnome.Nautilus.desktop')
 
-# Where the sessions of niri, COSMIC and XFCE, named by their
-# XDG_CURRENT_DESKTOP, must route these interfaces.
+# The portal packages that Ditana's wayfire-portals.conf assigns interfaces to,
+# each with the setting that installs it, and the file itself, which
+# install-wayfire ships. The routing checks take the portal packages from this
+# machine and the file from folders/, so they would not notice if one of these
+# left its setting.
+WAYFIRE_PORTAL_PACKAGES = (('install-wayfire', 'xdg-desktop-portal-wlr'),
+                           ('install-niri-or-wayfire', 'xdg-desktop-portal-gtk'),
+                           ('install-desktop-environment', 'gnome-keyring'))
+WAYFIRE_PORTAL_CONF = f'{PORTAL_CONFIG_DIR}/wayfire-portals.conf'
+
+# The value of XDG_CURRENT_DESKTOP in a Wayfire session, as specified
+# by the DesktopNames in Wayfire's own wayfire.desktop file.
+WAYFIRE = 'Wayfire:wlroots'
+
+# Where the sessions of niri, COSMIC, XFCE, and Wayfire, named by their
+# XDG_CURRENT_DESKTOP, must route these interfaces. None signifies the
+# complete absence of a portal. Within Wayfire, these are the interfaces
+# whose portal is not determined by the default in Ditana's
+# wayfire-portals.conf; check_portals_wayfire derives every other one from
+# the .portal files of WAYFIRE_DEFAULT.
 PORTAL_ROUTES = {
     'niri': {'ScreenCast': 'gnome', 'Screenshot': 'gnome', 'FileChooser': 'gtk'},
     'COSMIC': {'ScreenCast': 'cosmic', 'Screenshot': 'cosmic'},
     'XFCE': {'FileChooser': 'gtk'},
+    WAYFIRE: {'Secret': 'gnome-keyring', 'Inhibit': None},
 }
+
+# The portals that the default in Ditana's wayfire-portals.conf names, in the
+# sequence they appear. The interfaces each one implements are determined by
+# reading its .portal file, the one that xdg-desktop-portal reads.
+WAYFIRE_DEFAULT = ('wlr', 'gtk')
 
 # The run under niri lacking Ditana's files, in addition to one for each desktop
 # listed in PORTAL_ROUTES.
@@ -5009,6 +5042,19 @@ def portal_list(portals):
     return ", ".join(portals) if portals else "no portal"
 
 
+def portal_interfaces(path):
+    """The interfaces, by their full names, that the .portal file at PATH lists under Interfaces in its [portal] group.
+
+    xdg-desktop-portal reads the file as a GKeyFile, in which the key is
+    case-sensitive and = alone separates it from its value, and splits the
+    list at each semicolon; the one at its end leaves no name.
+    """
+    parser = configparser.ConfigParser(delimiters=('=',), interpolation=None, strict=False)
+    parser.optionxform = str
+    parser.read(path, encoding="utf-8")
+    return {name.strip() for name in parser.get('portal', 'Interfaces', fallback='').split(';') if name.strip()}
+
+
 def expect_portal_routes(desktop, routes, expected, out_errors):
     """Reports each interface of EXPECTED, by its short name, that ROUTES does not send to the one portal given there."""
     for interface, portal in expected.items():
@@ -5069,6 +5115,60 @@ def check_portals_without_gnome(routes, out_errors):
                                   f"nothing there.")
 
 
+def check_portals_wayfire(routes, implemented, out_errors):
+    """Under Wayfire, each interface that wlr.portal lists goes to wlr, Secret to gnome-keyring, each other interface that gtk.portal lists to gtk, and Inhibit and every remaining interface to no portal; for Settings, only the first portal counts.
+
+    Wayfire's own wayfire-portals.conf says default=wlr;*, and the * takes,
+    for each interface wlr does not implement, the alphabetically first
+    installed portal that does. With COSMIC installed, as it is by default,
+    FileChooser went to cosmic, and xdg-desktop-portal-cosmic crashes under
+    Wayfire as soon as it starts: it requires ext_foreign_toplevel_list_v1,
+    which Wayfire offers only with its ext-toplevel plugin. Qt and Flatpak
+    file dialogs did not appear at all. With xdg-desktop-portal-gnome, which
+    install-niri installs, Notification and many more went to gnome, whose
+    Notification reports success outside GNOME Shell and drops the
+    notification. Ditana's wayfire-portals.conf, which xdg-desktop-portal
+    reads on top of Wayfire's own, says default=wlr;gtk; and
+    Secret=gnome-keyring;. Its default outranks the lines of Wayfire's own
+    file, so it repeats Inhibit=none, and what it leaves open falls through
+    to the * there, so it sets every other interface that neither wlr nor
+    gtk implements to none. gnome implements every one of these, so a none
+    that goes missing hands its interface to gnome or cosmic, which this
+    check reports.
+
+    Which interfaces wlr and gtk implement comes from their .portal files
+    rather than from a list here. A later xdg-desktop-portal-gtk that
+    implements an interface the file sets to none leaves that interface
+    with no portal, and a later xdg-desktop-portal that brings an interface
+    neither implements hands it to the * unless the file sets it to none;
+    both show here as a route the check does not expect. Settings alone
+    collects the portals of every file, even of one that names Settings, so
+    every other installed portal that implements it follows gtk there:
+    cosmic and gnome on Ditana, and kde, too, where xdg-desktop-portal-kde
+    is installed. Settings asks each of them in turn, and one that crashes
+    drops out, so only the first counts. ROUTES maps each run to what
+    portal_routes() found, and IMPLEMENTED each portal of WAYFIRE_DEFAULT to
+    the interfaces its .portal file lists.
+    """
+    wayfire = routes[WAYFIRE]
+    named = {IMPL_PORTAL + interface: portal for interface, portal in PORTAL_ROUTES[WAYFIRE].items()}
+    for interface in sorted(wayfire.keys() | named.keys() | set().union(*implemented.values())):
+        listed_by = [portal for portal in WAYFIRE_DEFAULT if interface in implemented[portal]]
+        if interface in named:
+            portal, why = named[interface], ""
+        elif listed_by:
+            portal, why = listed_by[0], f", as {listed_by[0]}.portal lists it"
+        else:
+            portal, why = None, (f", as neither {' nor '.join(f'{p}.portal' for p in WAYFIRE_DEFAULT)} lists it, "
+                                 f"through a line {interface}=none in Ditana's wayfire-portals.conf")
+        expected = [] if portal is None else [portal]
+        portals = wayfire.get(interface, [])
+        settings = interface == IMPL_PORTAL + 'Settings'
+        if (portals[:1] if settings else portals) != expected:
+            out_errors.append(f"❌ Under {WAYFIRE}, xdg-desktop-portal routes {interface} to {portal_list(portals)}; "
+                              f"expected {portal_list(expected)}{' first' if settings and expected else ''}{why}.")
+
+
 def check_portal_runs_leave_nothing(runs, out_errors):
     """No process of a run of xdg-desktop-portal outlives it: none carries its runtime directory, and its bus takes no connection.
 
@@ -5122,20 +5222,47 @@ def check_niri_portal_setting(all_settings, out_errors):
                               f"which comes with xdg-desktop-portal-gnome.")
 
 
+def check_wayfire_portal_settings(all_settings, out_errors):
+    """install-wayfire still installs xdg-desktop-portal-wlr and ships wayfire-portals.conf, install-niri-or-wayfire still installs xdg-desktop-portal-gtk, and install-desktop-environment still installs gnome-keyring.
+
+    Ditana's wayfire-portals.conf hands ScreenCast and Screenshot to wlr,
+    Secret to gnome-keyring and most other interfaces to gtk. The routing
+    checks run xdg-desktop-portal with the portal packages installed on the
+    machine, which the workflows install by hand, not with those of the
+    settings, and with the file as folders/ holds it, whichever setting
+    ships it, so they stay green when one of these leaves its setting. An
+    interface whose portal is missing falls through to the * of Wayfire's
+    own file: ScreenCast, FileChooser and the others to cosmic or gnome,
+    which the file exists to avoid, and Secret to whatever other Secret
+    portal is installed, if any. Shipped by another setting, the file would
+    be missing where that setting is not selected. This check needs nothing
+    of the machine and never skips.
+    """
+    by_name = {setting.get('name'): setting for setting in all_settings}
+    for name, package in WAYFIRE_PORTAL_PACKAGES:
+        if package not in by_name.get(name, {}).get('arch-packages', []):
+            out_errors.append(f"❌ '{name}' no longer installs {package}, which the portals under Wayfire rest on; "
+                              f"the routing checks take the portal packages from this machine and do not notice.")
+    if WAYFIRE_PORTAL_CONF not in by_name.get('install-wayfire', {}).get('files', []):
+        out_errors.append(f"❌ 'install-wayfire' no longer ships {WAYFIRE_PORTAL_CONF}; the routing checks take it "
+                          f"from folders/, whichever setting ships it, and do not notice.")
+
+
 def check_portals(out_errors):
-    """Runs xdg-desktop-portal under niri, COSMIC and XFCE, and under niri without Ditana's files, and checks where it routes each interface.
+    """Runs xdg-desktop-portal under niri, COSMIC, XFCE and Wayfire, and under niri without Ditana's files, and checks where it routes each interface.
 
     Ditana's files are copied from folders/ into a directory of their own,
     which XDG_CONFIG_DIRS names, as the installer copies them into
     /etc/xdg. The checks skip where dbus-run-session, a portal package or
-    one of the configuration files of niri, COSMIC and XFCE is missing.
+    one of the configuration files of niri, COSMIC, XFCE and Wayfire is
+    missing.
     """
     missing = [f"{path} ({package})" for path, package in PORTAL_PREREQUISITES if not os.path.exists(path)]
     if shutil.which("dbus-run-session") is None:
         missing.insert(0, "dbus-run-session (dbus)")
     if missing:
         skip("portal-packages", f"No {', no '.join(missing)} here: skipping the checks of where xdg-desktop-portal "
-             f"routes each interface under niri, COSMIC and XFCE.", out_errors)
+             f"routes each interface under niri, COSMIC, XFCE and Wayfire.", out_errors)
         return
     with tempfile.TemporaryDirectory() as workdir:
         ditana = os.path.join(workdir, "xdg")
@@ -5156,15 +5283,19 @@ def check_portals(out_errors):
                 found.append(f"❌ xdg-desktop-portal under {label}: {problem}.")
         check_portal_runs_leave_nothing(directories, found)
         if not found:
+            implemented = {portal: portal_interfaces(f'{PORTAL_DATA_DIR}/portals/{portal}.portal')
+                           for portal in WAYFIRE_DEFAULT}
             check_portals_niri(routes, found)
             check_portals_niri_file_chooser_only(routes, found)
             check_portals_without_gnome(routes, found)
+            check_portals_wayfire(routes, implemented, found)
         out_errors.extend(found)
 
 
-print("🔍 Checking where xdg-desktop-portal routes each interface under niri, COSMIC and XFCE...")
+print("🔍 Checking where xdg-desktop-portal routes each interface under niri, COSMIC, XFCE and Wayfire...")
 portal_errors = []
 check_niri_portal_setting(settings, portal_errors)
+check_wayfire_portal_settings(settings, portal_errors)
 check_portals(portal_errors)
 for line in portal_errors:
     print(line)

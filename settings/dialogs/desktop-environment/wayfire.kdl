@@ -8,7 +8,20 @@
           "/usr/share/ditana/wayland-sessions/wayfire-ditana.desktop" \
           \ // === Wayfire config ===
           "/etc/skel/.config/wayfire.ini" \
-          "/usr/share/slick-greeter/badges/wayfire.svg"
+          "/usr/share/slick-greeter/badges/wayfire.svg" \
+          \ // === Portals ===
+          \ // Wayfire's own wayfire-portals.conf says default=wlr;*, and the * hands each
+          \ // interface that wlr lacks to the alphabetically first installed portal
+          \ // possessing it: cosmic when COSMIC is installed, whose backend crashes under
+          \ // Wayfire as it starts, preventing file dialogs from appearing, and gnome,
+          \ // whose Notification drops every notification outside GNOME Shell. This
+          \ // configuration forwards the interfaces to wlr, gtk, and gnome-keyring
+          \ // instead, and Inhibit, as in Wayfire's own file, along with every interface
+          \ // that none of these implements, to no portal. Only Settings continues to
+          \ // reach cosmic and gnome, and every other installed portal that implements it,
+          \ // after gtk. xdg-desktop-portal 1.22 reads this file on top of Wayfire's own
+          \ // file located in /usr/share/xdg-desktop-portal/.
+          "/etc/xdg/xdg-desktop-portal/wayfire-portals.conf"
     arch-packages "wayfire" \
                   "wayfire-plugins-extra" \
                   "wf-msg-git" \
