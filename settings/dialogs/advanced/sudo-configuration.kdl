@@ -14,4 +14,9 @@
   spdx-identifiers="ISC" \
   default-value=#true {
       files "/etc/sudoers.d/pwfeedback"
+      // The installer copies pwfeedback with the mode it has in the checkout from which the CI packs the
+      // configuration: git records no mode but the executable bit, and the umask 022 of that checkout leaves 0644.
+      // 'visudo -c' reports that as "bad permissions, should be mode 0440" at every check, although sudo reads the
+      // file. validate-logic.py demands this line.
+      chroot-script "chmod 440 /etc/sudoers.d/pwfeedback"
   }

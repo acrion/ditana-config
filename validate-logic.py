@@ -5403,8 +5403,9 @@ def shell_commands(line):
     """The commands of LINE, split as bash splits them at each ;, &&, || and | that is neither quoted nor escaped, each with whether it always runs.
 
     A quoted string and an escaped character are matched as a whole, so
-    that an operator inside them ends no command. An unbalanced quote
-    leaves a command that shlex.split() refuses.
+    that an operator inside them ends no command, and so is the redirection
+    >|, which writes to a file even where noclobber is set: its | is no
+    pipe. An unbalanced quote leaves a command that shlex.split() refuses.
 
     The first command of a line always runs, and so does one after ;. One
     after && or || runs only depending on how the command before it ends,
@@ -5413,7 +5414,7 @@ def shell_commands(line):
     only if a succeeds, and d runs in any case.
     """
     commands, start, always = [], 0, True
-    for match in re.finditer(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|(&&|\|\||[;|])""", line):
+    for match in re.finditer(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|>\||(&&|\|\||[;|])""", line):
         if match.group(1):
             commands.append((line[start:match.start()], always))
             start = match.end()
@@ -5627,6 +5628,511 @@ if user_units is not None:
 for line in portal_stop_errors:
     print(line)
 if portal_stop_errors:
+    errors = True
+
+# ---------------------------------------------------------------------------
+# Every file that a setting puts into /etc/sudoers.d/ has the mode 0440.
+#
+# sudo reads a file there with another mode as well, as long as neither its
+# group nor others can write to it, but visudo -c reports each file whose mode
+# is not 0440 with "bad permissions, should be mode 0440" at every check, and
+# whoever reads that looks for the fault in their own files.
+# ---------------------------------------------------------------------------
+
+SUDOERS_DIR = '/etc/sudoers.d/'
+SUDOERS_MODE = 0o440
+
+# /etc/sudoers.d as a script line names it, alone or with a path in it, and as
+# a >, >> or >| in the line writes to it. A path ends at a blank, a backtick
+# and an operator of bash. A path that comes after a quote ends at the next
+# quote as well, so that it takes in neither the quote that closes it nor the
+# path after it. In any other path a quoted part belongs to the name, as in
+# /etc/sudoers.d/50-"$N", and unquoted() takes away its quotes. A name that
+# goes on after sudoers.d, as /etc/sudoers.d.probe does, is that of another
+# directory.
+SUDOERS_PATH = (r"(?<=['\"])/etc/sudoers\.d(?![\w.-])(?:/[^\s'\"`;|&<>()]*)?"
+                r"|(?<![\w./'\"-])/etc/sudoers\.d(?![\w.-])(?:/(?:[^\s'\"`;|&<>()]|'[^']*'|\"(?:\\.|[^\"\\])*\")*)?")
+SUDOERS_PATH_RE = re.compile(SUDOERS_PATH)
+SUDOERS_WRITE_RE = re.compile(rf">>?\|?[ \t]*['\"]?({SUDOERS_PATH})")
+
+# What makes a name in /etc/sudoers.d/ one that a line fills in only when it
+# runs: a $ starts a variable of bash or of Raku and an @ an array of Raku,
+# braces hold Raku code or a brace expansion of bash, and a backslash starts an
+# escape of either.
+SUDOERS_FILLED_IN_RE = re.compile(r"[$@{}\\]")
+
+# An option of chmod: a long one, or one or more short ones after a single -.
+# chmod takes any other word that starts with -, such as -r or -w,o+w, for a
+# mode.
+CHMOD_OPTION_RE = re.compile(r"--.+|-[cfhvHLPR]+")
+
+
+def command_words(command):
+    """The words of COMMAND as bash splits them, or as blanks separate them where a quote is left open."""
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
+def unquoted(text):
+    """TEXT without the quotes around each of its quoted parts, as bash reads a word."""
+    return re.sub(r"""'([^']*)'|"((?:\\.|[^"\\])*)\"""",
+                  lambda match: match.group(1) if match.group(1) is not None else match.group(2), text)
+
+
+def sudoers_paths(regex, command):
+    """The paths that REGEX, SUDOERS_PATH_RE or SUDOERS_WRITE_RE, finds in COMMAND, each without its quotes."""
+    return [unquoted(path) for path in regex.findall(command)]
+
+
+def sudoers_path_kind(path):
+    """What PATH, as sudoers_paths() finds it, names: 'directory' for /etc/sudoers.d itself, 'expression' for a file whose name the line fills in only when it runs, and 'file' for a file whose name stands in the line."""
+    name = path[len(SUDOERS_DIR):]
+    if not name:
+        return 'directory'
+    return 'expression' if SUDOERS_FILLED_IN_RE.search(name) else 'file'
+
+
+def sudoers_commands(setting):
+    """Each command in a script field of SETTING that names /etc/sudoers.d, alone or with a path in it, as (field, line, command, always, words, program), in the order of the fields and their lines.
+
+    shell_commands() splits a line into its commands and tells whether a
+    command always runs, command_words() splits a command into its words,
+    and PROGRAM is the name of the first. A line in backticks is read
+    without them, as sudoers_mode_faults() tells.
+    """
+    commands = []
+    for field in INTERP_LIST_FIELDS:
+        for line in setting.get(field, []):
+            text = line.strip()
+            if is_backtick_code(text):
+                text = text[1:-1]
+            for command, always in shell_commands(text):
+                if SUDOERS_PATH_RE.search(command):
+                    words = command_words(command)
+                    program = os.path.basename(words[0]) if words else ""
+                    commands.append((field, line, command, always, words, program))
+    return commands
+
+
+def sudoers_files(setting):
+    """The files that SETTING puts into /etc/sudoers.d/: those in its files, and each that a command of its chroot-script other than a chmod or a chown writes with >, >> or >| under a name that stands in the line."""
+    written = {path for field, _, command, _, _, program in sudoers_commands(setting)
+               if field == 'chroot-script' and program not in ('chmod', 'chown')
+               for path in sudoers_paths(SUDOERS_WRITE_RE, command) if sudoers_path_kind(path) == 'file'}
+    return written.union(path for path in setting.get('files', []) if path.startswith(SUDOERS_DIR))
+
+
+def chmod_operands(words):
+    """The mode and the files of the chmod whose words are WORDS, as GNU chmod reads them, the mode None where there is none.
+
+    A word that CHMOD_OPTION_RE matches is an option, wherever it stands.
+    chmod takes any other word that starts with -, such as -r or -w,o+w,
+    for a mode rather than an option, and then every operand is a file;
+    otherwise the first operand is the mode. A word after -- is an operand
+    whatever it starts with, and so is a - alone.
+    """
+    modes, operands, options = [], [], True
+    for word in words[1:]:
+        if options and word == '--':
+            options = False
+        elif options and word.startswith('-') and word != '-':
+            if not CHMOD_OPTION_RE.fullmatch(word):
+                modes.append(word)
+        else:
+            operands.append(word)
+    if modes:
+        return ','.join(modes), operands
+    return (operands[0], operands[1:]) if operands else (None, [])
+
+
+def sudoers_mode_faults(setting):
+    """What leaves a file that SETTING puts into /etc/sudoers.d/ without the mode 0440, as (path, kind, message).
+
+    A setting puts a file there by shipping it in its files, which the
+    installer copies with the mode of the checkout before any chroot-script
+    runs, or by a chroot-script line that writes it with >, >> or >|, as
+    sudoers_files() finds them. A write creates the file with the mode the
+    umask leaves where it does not exist yet, and leaves the mode of one
+    that does alone. The mode then comes from a chmod in the chroot-script
+    of the same setting: its commands run in their order, a chmod before
+    the file exists fails and changes nothing, and the last chmod that
+    names the file decides. It counts only where it always runs, as
+    shell_commands() tells, since one after && or || runs only depending
+    on how the command before it ends, and only an octal mode is read. A
+    word such as -r or -w,o+w is a mode to chmod and no option, and
+    chmod_operands() reads it as chmod does. A file left with another mode,
+    or with one the check cannot tell, is a fault of the kind 'mode'.
+
+    The check knows the files of a setting only by their names, through
+    its files and the redirections of its chroot-script, and could not
+    tell the mode that any other mention of /etc/sudoers.d leaves. So each
+    such mention is a fault of its own: of the directory alone, as in
+    cp x /etc/sudoers.d/, install -t /etc/sudoers.d or cd /etc/sudoers.d,
+    after which a file lands there under a name the line does not give
+    ('directory'); of a file whose name the line fills in only when it
+    runs ('expression'); in a chroot-script command that is neither a
+    chmod nor a chown and does not write the file with >, >> or >|, a tee
+    or a cp for instance ('command'); in a script field other than
+    chroot-script ('field'); and in a chmod or chown of a file the setting
+    neither ships nor writes ('stray').
+
+    A line in backticks is read without them. The installer evaluates it
+    with Raku's qq, which replaces not only what stands in braces but also
+    a $variable, an @array and a backslash sequence, and hands the result
+    to bash, which has variables, brace expansions and escapes of its own.
+    A name in /etc/sudoers.d/ that holds a $, an @, a brace or a backslash
+    is therefore taken for one that the line fills in only when it runs,
+    in backticks or not, although bash alone leaves an @ as it is. A
+    quoted part of a name belongs to it, as bash reads it, so that
+    /etc/sudoers.d/"$N" is such a name as well.
+    """
+    shipped = [path for path in setting.get('files', []) if path.startswith(SUDOERS_DIR)]
+    owned = sudoers_files(setting)
+    exists = set(shipped)
+    state = {path: (None, "it comes from files, which the installer copies with the mode of the checkout, and git "
+                          "records no mode but the executable bit") for path in shipped}
+    faults = []
+    for field, line, command, always, words, program in sudoers_commands(setting):
+        named = []
+        for path in sudoers_paths(SUDOERS_PATH_RE, command):
+            kind = sudoers_path_kind(path)
+            if kind == 'directory':
+                faults.append((path, kind, f"names the directory {SUDOERS_DIR} itself in {line!r}, not a file in "
+                                           f"it: the check follows a file there only by its name, and could not "
+                                           f"tell which file the line puts there or touches, nor the mode it "
+                                           f"leaves."))
+            elif kind == 'expression':
+                faults.append((path, kind, f"names a file in {SUDOERS_DIR} in {line!r} whose name the line fills "
+                                           f"in only when it runs, from a variable, Raku code or an escape: the "
+                                           f"check could not tell which file that is, nor the mode the line "
+                                           f"leaves."))
+            else:
+                named.append(path)
+        if field != 'chroot-script':
+            faults += [(path, 'field', f"names {path} in its {field}: {line!r}. The check follows a file in "
+                                       f"{SUDOERS_DIR} only through files and chroot-script, and could not tell "
+                                       f"the mode this line leaves.") for path in named]
+            continue
+        if program in ('chmod', 'chown'):
+            faults += [(path, 'stray', f"names {path} in its {program} {line!r}, but neither ships nor writes the "
+                                       f"file: chroot-script lines of different settings run in no defined order, "
+                                       f"so the {program} belongs to the setting that puts the file there.")
+                       for path in named if path not in owned]
+            mode, files = chmod_operands(words) if program == 'chmod' else (None, [])
+            for path in files:
+                if path not in owned:
+                    continue
+                if not always:
+                    state[path] = (None, f"the chmod in {line!r} runs only depending on how the command before "
+                                         f"it ends")
+                elif mode.startswith('-'):
+                    state[path] = (None, f"the chmod in {line!r} gives the mode {mode}, a symbolic one that chmod "
+                                         f"takes for a mode rather than an option, and the check reads only an "
+                                         f"octal mode")
+                elif not re.fullmatch(r'[0-7]+', mode):
+                    state[path] = (None, f"the chmod in {line!r} gives no octal mode, the only kind the check "
+                                         f"reads")
+                else:
+                    state[path] = (int(mode, 8), f"the chmod in {line!r} sets {mode}")
+            continue
+        targets = [path for path in sudoers_paths(SUDOERS_WRITE_RE, command) if sudoers_path_kind(path) == 'file']
+        for path in targets:
+            if path not in exists:
+                exists.add(path)
+                state[path] = (None, f"{line!r} creates it with the mode the umask leaves")
+        faults += [(path, 'command', f"names {path} in {line!r}, which is neither a chmod nor a chown and does "
+                                     f"not write the file with >, >> or >|, so the check could not tell the mode "
+                                     f"it leaves.") for path in named if path not in targets]
+    for path in sorted(owned):
+        mode, reason = state[path]
+        if mode != SUDOERS_MODE:
+            faults.append((path, 'mode', f"leaves {path} without the mode 0440 that visudo -c demands: {reason}. A "
+                                         f"'chmod 440 {path}' in its chroot-script, after any line that creates the "
+                                         f"file, sets it."))
+    return faults
+
+
+def check_sudoers_mode_faults(out_errors):
+    """sudoers_mode_faults() reports each file in /etc/sudoers.d/ that a setting leaves without the mode 0440, and each mention of the directory or of a file in it that it cannot follow, and nothing else.
+
+    check_sudoers_modes rests on it, and on the settings alone it would
+    also pass if it saw no file at all. Each probe gives the fields of a
+    setting and the faults expected, as (path, kind). The first is what
+    10-ditana-editor and pwfeedback did until their settings gained a
+    chmod. A leading zero, an option, the -- that ends the options and
+    quotes change nothing about a chmod, and neither do backticks around
+    the line or a command before it on the same line after ;, whereas a
+    chmod after && runs only depending on how the command before it ends.
+    A symbolic mode is left unread on purpose, even one that amounts to
+    0440: the rule is chmod 440, which a reader of the settings can check
+    at a glance. -r and -w,o+w look like options but are symbolic modes,
+    and after a chmod 440 they leave the file with 0000 and 0442, which
+    passed while the check took them for options. A file written with >,
+    >> or >| after its chmod is a fault only where the write creates it:
+    one that is already there keeps its mode, and a chmod before the file
+    exists fails. The probe in backticks is the line of sudo-timeout,
+    which writes 99-timeout. shell_commands() used to cut >| at its |, and
+    then the line seemed to name the file without writing it. A tee writes
+    a file the check knows nothing of, and so does a line of
+    early-chroot-script, and a chmod of a file the setting neither ships
+    nor writes belongs to another setting or to none: each is reported.
+
+    So is the directory alone, which cp, install -t and cd name to put a
+    file there under a name the line does not give: such a file went
+    through with 0644. So is a file whose name the line fills in only when
+    it runs, from a variable of bash, $N or ${N}, or in a line in backticks
+    from Raku code, an @array or a backslash sequence. Such a name went
+    through where it began with Raku code, ${N} and 50-{...} were followed
+    as files named $ and 50-, and $N as one named $N. shellcheck lets a
+    variable of bash through only in quotes, as in /etc/sudoers.d/"$N" or
+    /etc/sudoers.d/50-"$N", and a quoted part belongs to the name as bash
+    reads it, so that a quoted name is the file it names. A path in quotes
+    ends with them, and a second one in the same line is a path of its
+    own. Nothing outside /etc/sudoers.d/ is reported.
+    """
+    probe, other = SUDOERS_DIR + 'probe', SUDOERS_DIR + 'other'
+    raku = "{Settings.instance.get('user-name')}"
+    cases = [
+        ({'files': [probe]}, [(probe, 'mode')]),
+        ({'files': [probe], 'chroot-script': [f"chmod 440 {probe}"]}, []),
+        ({'files': [probe], 'chroot-script': [f"chmod 0440 {probe}"]}, []),
+        ({'files': [probe], 'chroot-script': [f"chmod -v 440 '{probe}'"]}, []),
+        ({'files': [probe], 'chroot-script': [f"chmod -- 440 {probe}"]}, []),
+        ({'files': [probe], 'chroot-script': [f"`chmod 440 {probe}`"]}, []),
+        ({'files': [probe], 'chroot-script': [f"true; chmod 440 {probe}"]}, []),
+        ({'files': [probe], 'chroot-script': [f"chmod 644 {probe}"]}, [(probe, 'mode')]),
+        ({'files': [probe], 'chroot-script': [f"chmod u=r,g=r,o= {probe}"]}, [(probe, 'mode')]),
+        ({'files': [probe], 'chroot-script': [f"chmod 440 {probe}", f"chmod -r {probe}"]}, [(probe, 'mode')]),
+        ({'files': [probe], 'chroot-script': [f"chmod 440 {probe}", f"chmod -w,o+w {probe}"]}, [(probe, 'mode')]),
+        ({'files': [probe], 'chroot-script': [f"true && chmod 440 {probe}"]}, [(probe, 'mode')]),
+        ({'files': [probe], 'chroot-script': [f"chmod 440 {probe}", f"chmod 644 {probe}"]}, [(probe, 'mode')]),
+        ({'files': [probe], 'chroot-script': [f"chmod 440 {probe}", f"echo x >> {probe}"]}, []),
+        ({'chroot-script': [f"`echo 'Defaults timestamp_timeout={{Settings.instance.get('sudo-timeout')}}' > {probe}`",
+                            f"chmod 440 {probe}", f"chown root:root {probe}"]}, []),
+        ({'chroot-script': [f"echo x >{probe}; chmod 440 {probe}"]}, []),
+        ({'chroot-script': [f"echo x >| {probe}", f"chmod 440 {probe}"]}, []),
+        ({'chroot-script': [f"echo x > {probe}", f"chown root:root {probe}"]}, [(probe, 'mode')]),
+        ({'chroot-script': [f"chmod 440 {probe}", f"echo x > {probe}"]}, [(probe, 'mode')]),
+        ({'chroot-script': [f"echo x | tee {probe}", f"chmod 440 {probe}"]}, [(probe, 'command'), (probe, 'stray')]),
+        ({'early-chroot-script': [f"echo x > {probe}"], 'chroot-script': [f"chmod 440 {probe}"]},
+         [(probe, 'field'), (probe, 'stray')]),
+        ({'files': [probe], 'chroot-script': [f"chmod 440 {other}"]}, [(other, 'stray'), (probe, 'mode')]),
+        ({'chroot-script': [f"cp /usr/share/doc/sudo/probe {SUDOERS_DIR}"]}, [(SUDOERS_DIR, 'directory')]),
+        ({'chroot-script': ["install -m 440 -t /etc/sudoers.d probe"]}, [('/etc/sudoers.d', 'directory')]),
+        ({'chroot-script': ["cd /etc/sudoers.d && echo x > probe"]}, [('/etc/sudoers.d', 'directory')]),
+        ({'chroot-script': [f"echo x > {probe}$N", f"chmod 440 {probe}$N"]}, [(probe + '$N', 'expression')] * 2),
+        ({'chroot-script': [f"echo x > {probe}${{N}}", f"chmod 440 {probe}${{N}}"]},
+         [(probe + '${N}', 'expression')] * 2),
+        ({'chroot-script': [f'echo x > {SUDOERS_DIR}"$N"', f'chmod 440 {SUDOERS_DIR}"$N"']},
+         [(SUDOERS_DIR + '$N', 'expression')] * 2),
+        ({'chroot-script': [f'echo x > {SUDOERS_DIR}50-"$N"', f'chmod 440 {SUDOERS_DIR}50-"$N"']},
+         [(SUDOERS_DIR + '50-$N', 'expression')] * 2),
+        ({'chroot-script': [f'echo x > {SUDOERS_DIR}"probe"', f'chmod 440 {SUDOERS_DIR}"probe"']}, []),
+        ({'chroot-script': [f'echo x > "{probe}"', f"chmod 440 {probe}"]}, []),
+        ({'files': [probe, other], 'chroot-script': [f"chmod 440 '{probe}' '{other}'"]}, []),
+        ({'chroot-script': [f"`echo x > {SUDOERS_DIR}50-{raku}`", f"`chmod 440 {SUDOERS_DIR}50-{raku}`"]},
+         [(SUDOERS_DIR + '50-{Settings.instance.get', 'expression')] * 2),
+        ({'chroot-script': [f"`echo x > {SUDOERS_DIR}{raku}`"]},
+         [(SUDOERS_DIR + '{Settings.instance.get', 'expression')]),
+        ({'chroot-script': [f"`echo x > {probe}@names[0]`"]}, [(probe + '@names[0]', 'expression')]),
+        ({'chroot-script': [f"`echo x > {probe}\\x41`"]}, [(probe + '\\x41', 'expression')]),
+        ({'files': ['/etc/sudoers'], 'chroot-script': ["echo x > /etc/sudoers.d.probe"]}, []),
+    ]
+    for setting, expected in cases:
+        got = [(path, kind) for path, kind, _ in sudoers_mode_faults(setting)]
+        if sorted(got) != sorted(expected):
+            out_errors.append(f"❌ sudoers_mode_faults() finds {got!r} for the probe setting {setting!r}; expected "
+                              f"{expected!r}.")
+
+
+def check_sudoers_modes(all_settings, out_errors):
+    """Every file that a setting puts into /etc/sudoers.d/ gets the mode 0440 from a chmod 440 in the chroot-script of the same setting.
+
+    git records no mode of a file but the executable bit, so a file has the
+    mode that the umask leaves in the checkout from which the CI packs the
+    archive of the configuration, 0644 under its umask 022, and the
+    installer copies the files of a setting with that mode.
+    10-ditana-editor and pwfeedback were installed that way, 0644
+    root:root, until their settings gained a chmod: sudo read them, but
+    visudo -c reported both as "bad permissions, should be mode 0440" at
+    every check. 99-timeout, which the chroot-script of sudo-timeout
+    writes, had its chmod 440 from the start, since a file that a
+    chroot-script creates gets the mode the umask leaves. The chmod
+    belongs to the setting that puts the file there, after the line that
+    creates it: chroot-script lines of different settings run in no
+    defined order, and a chmod in another setting could run before the
+    file exists, or where the setting that ships it is off and the file
+    never comes. Either way the chmod fails, and chroot-install.sh runs the
+    lines under set -e. No chown is needed: the installer copies the files
+    as root, and the chroot-script runs as root. What counts as putting a
+    file there and as setting its mode is up to sudoers_mode_faults(),
+    which check_sudoers_mode_faults pins down.
+    """
+    for s in all_settings:
+        for _, _, message in sudoers_mode_faults(s):
+            out_errors.append(f"❌ Setting '{s.get('name', 'unknown')}' {message}")
+
+
+print("🔍 Checking that every file in /etc/sudoers.d/ gets the mode 0440...")
+sudoers_errors = []
+check_sudoers_mode_faults(sudoers_errors)
+check_sudoers_modes(settings, sudoers_errors)
+for line in sudoers_errors:
+    print(line)
+if sudoers_errors:
+    errors = True
+
+# ---------------------------------------------------------------------------
+# sudo reads every file that a setting puts into /etc/sudoers.d/.
+#
+# sudo skips a file there whose name contains a dot or ends with ~, without a
+# word, and it does not take what it cannot parse in a file there. Either way a
+# new installation gets a file that does not do what its setting promises.
+# ---------------------------------------------------------------------------
+
+
+def sudo_skips(path):
+    """Whether sudo skips PATH, a file in /etc/sudoers.d/, when it reads the directory: its name there contains a dot or ends with ~."""
+    name = path[len(SUDOERS_DIR):]
+    return '.' in name or name.endswith('~')
+
+
+def sudoers_name_faults(setting):
+    """The files that SETTING puts into /etc/sudoers.d/, as sudoers_files() finds them, that sudo skips, in sorted order."""
+    return sorted(path for path in sudoers_files(setting) if sudo_skips(path))
+
+
+def check_sudoers_name_faults(out_errors):
+    """sudoers_name_faults() finds each file that a setting ships or writes into /etc/sudoers.d/ under a name that sudo skips, and nothing else.
+
+    check_sudoers_names rests on it, and on the settings alone it would
+    also pass if it found no file at all. Each probe gives the fields of a
+    setting and the files expected. A dot counts anywhere in the name, a ~
+    only at its end, as sudo reads the names. A file that a chroot-script
+    line writes counts as one from files does, whereas a chmod puts no file
+    there: sudoers_mode_faults() reports a chmod of a file the setting
+    neither ships nor writes.
+    """
+    probe = SUDOERS_DIR + 'probe'
+    cases = [
+        ({'files': [probe]}, []),
+        ({'files': [probe + '.conf']}, [probe + '.conf']),
+        ({'files': [probe + '~']}, [probe + '~']),
+        ({'files': [SUDOERS_DIR + 'pro~be']}, []),
+        ({'chroot-script': [f"echo x > {probe}.conf", f"chmod 440 {probe}.conf"]}, [probe + '.conf']),
+        ({'chroot-script': [f"chmod 440 {probe}.conf"]}, []),
+    ]
+    for setting, expected in cases:
+        got = sudoers_name_faults(setting)
+        if got != expected:
+            out_errors.append(f"❌ sudoers_name_faults() finds {got!r} for the probe setting {setting!r}; expected "
+                              f"{expected!r}.")
+
+
+def check_sudoers_names(all_settings, out_errors):
+    """No setting puts a file into /etc/sudoers.d/ under a name that contains a dot or ends with ~.
+
+    sudo reads the directory through the @includedir in /etc/sudoers and
+    skips such a file without a word, so as to leave out what editors and
+    package managers keep beside a file, such as a backup that ends with ~
+    or a .pacnew. A pwfeedback.conf would be installed and never read, and
+    nothing would tell. Which files a setting puts there is up to
+    sudoers_files(), as for the mode.
+    """
+    for s in all_settings:
+        for path in sudoers_name_faults(s):
+            out_errors.append(f"❌ Setting '{s.get('name', 'unknown')}' puts {path} into {SUDOERS_DIR}, but sudo "
+                              f"skips a file there whose name contains a dot or ends with ~, without a word: the "
+                              f"file would never be read.")
+
+
+def visudo_fault(visudo, path):
+    """What VISUDO -c -f reports about the file PATH where it does not parse as a file of sudoers, None where it does.
+
+    -f names the file, and visudo then checks its syntax alone, not its
+    owner and mode, as it does where it checks /etc/sudoers: a file in the
+    repository has the mode of the checkout and the owner who checked it
+    out.
+    """
+    res = subprocess.run([visudo, "-c", "-f", path], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if res.returncode == 0:
+        return None
+    return res.stderr.strip() or res.stdout.strip() or f"visudo exits with {res.returncode}"
+
+
+def check_visudo_fault(visudo, workdir, out_errors):
+    """visudo_fault() reports a syntax error and an unknown Defaults entry, and passes a file that sudo parses, whatever its mode.
+
+    check_sudoers_syntax rests on it, and on the shipped files alone it
+    would also pass if visudo checked nothing. Each probe is the text of a
+    file and whether visudo_fault() reports it: the line of
+    10-ditana-editor, then the same line with its closing quote lost, and
+    pwfeedback misspelt, a Defaults entry that sudo does not know. Each
+    probe has the mode 0644 that the files have in the checkout, which
+    visudo -c reports for a file in /etc/sudoers.d/ but must not report
+    here.
+    """
+    cases = [
+        ('Defaults env_keep += "EDITOR VISUAL"\n', False),
+        ('Defaults env_keep += "EDITOR VISUAL\n', True),
+        ("Defaults pwfeedbak\n", True),
+    ]
+    for number, (text, faulty) in enumerate(cases):
+        path = os.path.join(workdir, f"probe-{number}")
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, 0o644)
+        fault = visudo_fault(visudo, path)
+        if (fault is not None) != faulty:
+            out_errors.append(f"❌ visudo_fault() finds {fault!r} in a probe file holding {text!r}; expected "
+                              f"{'a fault' if faulty else 'none'}.")
+
+
+def check_sudoers_syntax(all_settings, out_errors):
+    """visudo -c -f parses every file that a setting ships into /etc/sudoers.d/, and the check skips where visudo is missing.
+
+    visudo -c -f reads a file as sudo reads one, and needs no root for it.
+    A file that sudo cannot parse would go into every new installation:
+    sudo discards a line with a syntax error from the error to its end,
+    since 1.9.3, so what the line sets is lost, and an older sudo refuses
+    to run at all. sudo comes with base-devel, so the container of the CI
+    has visudo, the check runs there, and its skip would be an error. A
+    file that a chroot-script writes is left out, as its text comes about
+    only when the line runs. A file that visudo cannot open is a fault as
+    well, although the check of the referenced files reports a missing one
+    too: passed over, it would let the check pass on files it never read.
+    """
+    visudo = shutil.which("visudo")
+    if visudo is None:
+        skip("visudo", "No visudo here: skipping the syntax check of the files that settings ship into "
+             f"{SUDOERS_DIR}.", out_errors)
+        return
+    with tempfile.TemporaryDirectory() as workdir:
+        check_visudo_fault(visudo, workdir, out_errors)
+    shipped = {}
+    for s in all_settings:
+        for path in s.get('files', []):
+            if path.startswith(SUDOERS_DIR):
+                shipped.setdefault(path, []).append(s.get('name', 'unknown'))
+    for path, names in sorted(shipped.items()):
+        source = os.path.join("folders", path.lstrip("/"))
+        fault = visudo_fault(visudo, source)
+        if fault is not None:
+            out_errors.append(f"❌ visudo -c -f does not parse {source}, which "
+                              f"{' and '.join(repr(name) for name in names)} ship{'s' if len(names) == 1 else ''} "
+                              f"to {path}: {fault}")
+
+
+print("🔍 Checking that sudo reads every file in /etc/sudoers.d/...")
+sudoers_read_errors = []
+check_sudoers_name_faults(sudoers_read_errors)
+check_sudoers_names(settings, sudoers_read_errors)
+check_sudoers_syntax(settings, sudoers_read_errors)
+for line in sudoers_read_errors:
+    print(line)
+if sudoers_read_errors:
     errors = True
 
 # ---------------------------------------------------------------------------

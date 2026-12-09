@@ -71,7 +71,12 @@
                   #"echo DEBUGINFOD_URLS="https://debuginfod.archlinux.org" >>/etc/environment.d/ditana-set-arch-debuginfo.conf"# \
                   #"sed -i 's|@@KEYBOARD_DELAY@@|'"$KEYBOARD_DELAY"'|' /etc/systemd/system/ditana_kbdrate.service"# \
                   #"sed -i 's|@@KEYBOARD_RATE@@|'"$KEYBOARD_RATE"'|' /etc/systemd/system/ditana_kbdrate.service"# \
-                  "systemctl enable ditana_kbdrate.service"
+                  "systemctl enable ditana_kbdrate.service" \
+                  \ // The installer copies 10-ditana-editor with the mode it has in the checkout from which the CI
+                  \ // packs the configuration: git records no mode but the executable bit, and the umask 022 of that
+                  \ // checkout leaves 0644. sudo reads it all the same, but 'visudo -c' reports it as "bad
+                  \ // permissions, should be mode 0440" at every check. validate-logic.py demands this line.
+                  "chmod 440 /etc/sudoers.d/10-ditana-editor"
   }
 
 - name="block-localsearch" default-value=#true {
