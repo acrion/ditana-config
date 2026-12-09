@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026 acrion innovations GmbH
+# Authors: Stefan Zipproth, s.zipproth@acrion.ch
+#
+# This file is part of ditana-config, see https://github.com/acrion/ditana-config
+#
+# ditana-config is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# ditana-config is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with ditana-config. If not, see <https://www.gnu.org/licenses/>.
+
+# Starts «zpool trim» or «zpool scrub» on every ZFS pool that is imported when
+# it runs: ditana-zfs-trim.service runs it weekly with "trim",
+# ditana-zfs-scrub.service monthly with "scrub". The pool Ditana is installed
+# on, a pool added later, the pool of a data disk imported again after a
+# reinstallation and a USB disk that happens to be attached are all covered
+# alike; a pool that is not imported is none of its business.
+#
+# Each pool goes to the unit of zfs-utils made for it, zfs-trim@POOL.service or
+# zfs-scrub@POOL.service, which waits for a trim or scrub that is already
+# running instead of starting another, pauses a scrub at shutdown and starts
+# nothing on battery power. The units are started with --no-block, so that the
+# pools run at the same time and this script does not wait for any of them. A
+# unit hands its instance name to zpool as it stands (%i), so the pool name
+# goes into it unescaped: systemd-escape would turn the dash in my-pool into
+# \x2d, and zpool would look for a pool of that name.
+#
+# A pool is skipped, with one line that names the reason, where it asks for
+# that or where its unit could not do its work:
+#
+# - Its user property org.ditana:trim or org.ditana:scrub is off, set with
+#   «zpool set org.ditana:trim=off POOL» and cleared with
+#   «zpool set org.ditana:trim= POOL». The property is stored in the pool, so
+#   the choice goes with the pool into a reinstallation and to another
+#   machine.
+# - Its health is neither ONLINE nor DEGRADED, such as SUSPENDED after its USB
+#   disk was pulled without «zpool export», or it is imported read-only. ZFS
+#   refuses trim, scrub and wait on such a pool. Nothing more is asked about
+#   it: whatever zpool could tell about its drives or its scans, the pool
+#   would stay out.
+# - At a trim, a drive that «zpool trim POOL» covers cannot be trimmed. The
+#   command covers every leaf of the vdev tree of the pool: the drives of log,
+#   special and dedup vdevs, and a hot spare that has stepped in for a drive,
+#   which is a leaf below spare-N, but no cache device and no spare that has
+#   not stepped in. It fails on a drive that ZFS cannot write to (OFFLINE,
+#   FAULTED, UNAVAIL, REMOVED), and since OpenZFS 2.4 also on a drive without
+#   TRIM, such as a hard disk or an SSD behind a USB adapter that does not
+#   pass TRIM on, even where the other drives have it (openzfs/zfs#18181).
+#   zfs-trim@POOL.service would then fail every week.
+# - At a trim, «zpool remove» is evacuating a vdev of the pool, or a RAID-Z
+#   vdev of it is being expanded: until that is done, ZFS refuses to trim the
+#   drives below that vdev, and «zpool trim POOL» fails.
+# - At a scrub, a resilver or rebuild is running on it, or an error scrub
+#   («zpool scrub -e») that runs or is paused: ZFS starts no scrub during any
+#   of them. zfs-scrub@POOL.service would fail, or, during an error scrub
+#   that runs, take it for a scrub, wait for nothing and end without one.
+#
+# It ends with status 1 where it could not start the unit of a pool that it
+# did not skip, once it has started the units of all other pools, so that
+# «systemctl --failed» shows ditana-zfs-trim.service or
+# ditana-zfs-scrub.service. That happens where a zpool query or systemctl
+# fails, and for a pool whose name holds a blank: ZFS allows it, a unit name
+# cannot hold it, and «zpool set org.ditana:trim=off POOL» keeps such a pool
+# out.
+#
+# Usage: zpool-maintenance {trim|scrub}
+
+set -uo pipefail
+
+usage() {
+    printf 'usage: %s {trim|scrub}\n' "${0##*/}" >&2
+    exit 2
+}
+
+(( $# == 1 )) || usage
+case $1 in
+    trim|scrub) readonly OP=$1 ;;
+    *) usage ;;
+esac
+readonly PROPERTY="org.ditana:$OP"
+
+# The characters of a pool name that a unit name can hold as well. ZFS also
+# allows a blank, which a unit name cannot hold.
+readonly UNIT_NAME_RE='^[[:alnum:]_.:-]+$'
+
+# How «zpool status» shows what keeps ZFS from trimming the drives below a
+# vdev: «zpool remove» evacuating it, "Evacuation of VDEV in progress since",
+# and an expansion of the RAID-Z vdev VDEV, "expansion of VDEV in progress
+# since", also while the expansion waits for a resilver.
+readonly REMOVAL_RE=$'Evacuation of [^\n]+ in progress since'
+readonly EXPANSION_RE=$'expansion of [^\n]+ in progress since'
+
+# How «zpool status» shows what keeps ZFS from starting a scrub: a healing
+# resilver, "resilver in progress since", a sequential rebuild of VDEV,
+# "resilver (VDEV) in progress since", and an error scrub, "error scrub in
+# progress since", or "error scrub paused since" once it is paused.
+readonly RESILVER_RE='resilver( \([^)]*\))? in progress since'
+readonly ERROR_SCRUB_RE='error scrub (in progress|paused) since'
+
+# Runs zpool with the given arguments and prints what it wrote to stderr, then
+# what it wrote to stdout, then its exit status, each ended by a NUL byte,
+# which none of them holds, so that the caller can tell the three apart.
+zpool_apart() {
+    local out
+    { out=$(zpool "$@" 2>&4); } 4>&1
+    printf '\0%s\0%s\0' "$out" "$?"
+}
+
+# Prints what keeps «zpool trim POOL» from succeeding, "DRIVE does not support
+# TRIM" or "DRIVE is STATE" for each such drive, separated by "; ", and nothing
+# where nothing does. Returns 1 where zpool cannot tell.
+#
+# «zpool get ... all-vdevs» prints the values of the vdevs of the pool: only a
+# leaf has a trim_support of on or off, and only a vdev of the vdev tree has a
+# parent, while that of the root is "-". A spare that has stepped in for a
+# drive is listed twice under its name, as a spare and as the leaf below
+# spare-N, both times with the values of the leaf. A vdev without a ZAP of its
+# own, where ZFS keeps the properties of a vdev, gets no values at all: a
+# cache device, a spare that has not stepped in, and the root of a pool
+# without feature@vdev_zaps_v2. For each property that zpool asks of such a
+# vdev, some of them twice, it writes "cannot get vdev property PROPERTY from
+# VDEV in POOL: invalid argument for this pool operation" to stderr, and still
+# ends with 0. Those lines tell no more than that the vdev is none that
+# «zpool trim POOL» covers, so they do not go to the journal. Any other line on
+# stderr means that zpool failed to get the values of a vdev, although it ends
+# with 0 then as well: the line goes to the journal, and zpool cannot tell. A
+# drive counts only with a parent other than "-", so that a cache device or a
+# spare that has not stepped in stays out also should a later zpool list it
+# with values.
+trim_obstacles() {
+    local err="" out="" result="" line name property value obstacles="" failed=""
+    local -a order=()
+    local -A seen=() support=() state=() parent=()
+    {
+        IFS= read -r -d '' err
+        IFS= read -r -d '' out
+        IFS= read -r -d '' result
+    } < <(zpool_apart get -H -o name,property,value trim_support,state,parent "$1" all-vdevs)
+    while IFS= read -r line; do
+        [[ -n $line && $line != "cannot get vdev property "*": invalid argument for this pool operation" ]] || continue
+        printf '%s\n' "$line" >&2
+        failed=1
+    done <<< "$err"
+    [[ -z $failed && $result == 0 ]] || return 1
+    while IFS=$'\t' read -r name property value; do
+        [[ -n $name ]] || continue
+        if [[ -z ${seen[$name]+set} ]]; then
+            seen[$name]=1
+            order+=("$name")
+        fi
+        case $property in
+            trim_support) support[$name]=$value ;;
+            state) state[$name]=$value ;;
+            parent) parent[$name]=$value ;;
+        esac
+    done <<< "$out"
+    for name in "${order[@]}"; do
+        [[ ${support[$name]-} == on || ${support[$name]-} == off ]] || continue
+        [[ ${parent[$name]-unknown} != - ]] || continue
+        case ${state[$name]-} in
+            ONLINE|DEGRADED)
+                [[ ${support[$name]} == on ]] || obstacles+="${obstacles:+; }$name does not support TRIM" ;;
+            *)
+                obstacles+="${obstacles:+; }$name is ${state[$name]:-in an unknown state}" ;;
+        esac
+    done
+    printf '%s' "$obstacles"
+}
+
+if ! pools=$(zpool list -H -o name,health,readonly,"$PROPERTY"); then
+    echo "Cannot list the imported pools." >&2
+    exit 1
+fi
+
+status=0
+while IFS=$'\t' read -r -u 3 pool health read_only choice; do
+    [[ -n $pool ]] || continue
+    if [[ $choice == off ]]; then
+        echo "Skipping pool $pool: $PROPERTY is off."
+        continue
+    fi
+    if [[ $health != ONLINE && $health != DEGRADED ]]; then
+        echo "Skipping pool $pool: its health is $health."
+        continue
+    fi
+    if [[ $read_only == on ]]; then
+        echo "Skipping pool $pool: it is imported read-only."
+        continue
+    fi
+    if [[ $OP == trim ]]; then
+        if ! obstacles=$(trim_obstacles "$pool"); then
+            echo "Cannot tell whether pool $pool can be trimmed: zpool get failed." >&2
+            status=1
+            continue
+        fi
+        if [[ -n $obstacles ]]; then
+            echo "Skipping pool $pool: $obstacles."
+            continue
+        fi
+    fi
+    if ! report=$(zpool status "$pool"); then
+        echo "Cannot tell what is running on pool $pool: zpool status failed." >&2
+        status=1
+        continue
+    fi
+    busy=""
+    if [[ $OP == trim ]]; then
+        if [[ $report =~ $REMOVAL_RE ]]; then
+            busy="a vdev is being removed from it"
+        elif [[ $report =~ $EXPANSION_RE ]]; then
+            busy="a RAID-Z vdev of it is being expanded"
+        fi
+    elif [[ $report =~ $RESILVER_RE ]]; then
+        busy="a resilver or rebuild is running on it"
+    elif [[ $report =~ $ERROR_SCRUB_RE ]]; then
+        busy="an error scrub is running or paused on it"
+    fi
+    if [[ -n $busy ]]; then
+        echo "Skipping pool $pool: $busy."
+        continue
+    fi
+    if [[ ! $pool =~ $UNIT_NAME_RE ]]; then
+        echo "Cannot $OP pool '$pool': zfs-$OP@.service takes the pool from its unit name, which cannot hold" \
+             "a blank. «zpool set $PROPERTY=off '$pool'» keeps the pool out." >&2
+        status=1
+        continue
+    fi
+    unit="zfs-$OP@$pool.service"
+    if systemctl start --no-block "$unit"; then
+        echo "Starting $unit."
+    else
+        echo "Could not start $unit." >&2
+        status=1
+    fi
+done 3<<< "$pools"
+
+exit "$status"

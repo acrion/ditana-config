@@ -56,26 +56,27 @@ Enable this option only if your memory contents are known to compress well. You 
     chroot-script "`sed -i 's|@@ZFS_ARC_MAX@@|{ min(8, max(1, Settings.instance.get('total-ram-gib') div 4)) * 1024 * 1024 * 1024 }|' /etc/modprobe.d/ditana-zfs.conf`"
   }
 
-// The next two settings name the root pool. ditana-root refers to the name
-// set by Partition.rakumod inside ditana-installer; no component in this
-// repository has the ability to confirm that the two stay aligned, therefore
-// a change of name there must also be performed here.
 - name="enable-zfs-trim" \
   dialog-name="Storage & File System Options" \
-  short-description="Weekly TRIM of the ZFS pool" \
+  short-description="Weekly TRIM of the ZFS pools" \
   long-description="""
-Weekly TRIM of the ZFS pool: TRIM tells an SSD which blocks no longer hold data, so that the drive can erase them in the background. ZFS never overwrites data in place (copy-on-write), so it frees blocks all the time. As long as the drive is not told about them, it has to treat every block that was ever written as still in use. Over time this lowers write performance and adds wear, because the drive keeps copying data that is no longer needed while it reclaims space internally.
+Weekly TRIM of the ZFS pools: TRIM tells an SSD which blocks no longer hold data, so that the drive can erase them in the background. ZFS never overwrites data in place (copy-on-write), so it frees blocks all the time. As long as the drive is not told about them, it has to treat every block that was ever written as still in use. Over time this lowers write performance and adds wear, because the drive keeps copying data that is no longer needed while it reclaims space internally.
 
-The weekly «fstrim.timer» (System Maintenance Tools) does not cover ZFS, and Ditana leaves the pool property «autotrim» of its pool «ditana-root» at its default, off. This option enables «zfs-trim-weekly@ditana-root.timer» from zfs-utils, which runs «zpool trim» on the pool once a week. A run missed while the computer was off is caught up after the next boot; a run that falls due while the computer runs on battery power is skipped.
+The weekly «fstrim.timer» (System Maintenance Tools) does not cover ZFS, and Ditana leaves the pool property «autotrim» at its default, off. This option enables «ditana-zfs-trim.timer», which once a week runs «zpool trim» on every pool that is imported at that moment: the pool Ditana is installed on, a pool added later such as a second SSD, the pool of a data disk imported again with «zpool import» after a reinstallation, and the pool of a USB disk that happens to be attached. Each pool is trimmed by its own «zfs-trim@<pool>.service» from zfs-utils, all of them at the same time. A run missed while the computer was off is caught up after the next boot; a run that falls due while the computer runs on battery power is skipped.
+
+A pool is left out, with a line in the journal («journalctl -u ditana-zfs-trim») that names the reason, if one of its drives does not support TRIM, such as a hard disk, an SSD behind a USB adapter that does not pass TRIM on, or a virtual disk without discard; if one of its drives is offline, faulted, unavailable or removed; while «zpool remove» is evacuating one of its vdevs or one of its RAID-Z vdevs is being expanded, since ZFS trims none of their drives until that is done; if its health, as «zpool status» shows it, is neither ONLINE nor DEGRADED, as after ZFS has suspended the pool because its USB disk was unplugged without «zpool export»; or if it is imported read-only. Cache devices and hot spares do not count, since «zpool trim» leaves them alone, except for a hot spare that has stepped in for a drive: it counts like any other drive. A pool can also leave itself out: «zpool set org.ditana:trim=off <pool>» keeps it out, and «zpool set org.ditana:trim= <pool>» takes it back in. The property is stored in the pool itself, so the choice stays with the pool across a reinstallation and on another Ditana machine.
 
 «autotrim» is deliberately not used instead: the ZFS documentation (zpoolprops(7)) warns that automatic trimming of recently freed blocks can put significant stress on the storage device, and that for lower-end devices a periodic on-demand trim often achieves most of the benefit.
 
-On a drive that does not support TRIM, such as a hard disk, an SSD behind a USB adapter that does not pass TRIM on, or a virtual disk without discard, every run fails and «zfs-trim@ditana-root.service» is listed as failed; disable this option there. In a virtual machine it is off by default, because many virtual disks do not support TRIM. Enable it there if the virtual disk supports TRIM (discard).
+In a virtual machine this option is off by default, because many virtual disks do not support TRIM. Enable it there if the virtual disk supports TRIM (discard).
 """ \
   spdx-identifiers="CDDL" \
   available="`zfs-filesystem`" \
   default-value="`zfs-filesystem AND NOT virtual-environment`" {
-    chroot-script "systemctl enable zfs-trim-weekly@ditana-root.timer"
+    files "/etc/systemd/system/ditana-zfs-trim.timer" \
+          "/etc/systemd/system/ditana-zfs-trim.service" \
+          "/usr/lib/ditana/zpool-maintenance"
+    chroot-script "systemctl enable ditana-zfs-trim.timer"
   }
 
 - name="enable-zfs-scrub" \
@@ -86,12 +87,17 @@ Monthly ZFS scrub: A scrub reads every block in the pool and verifies it against
 
 The self-healing ZFS is known for needs a second copy to repair from. Ditana creates its pool on a single drive. There, ZFS can repair damaged metadata, of which it keeps an extra copy by default, while damaged file data can only be detected: «zpool status -v» then names the affected files, so that they can be restored from a backup. On a pool with redundancy (a mirror or RAID-Z), a scrub also repairs damaged file data from an intact copy, and so it does on a single drive for data written while its dataset had the property copies=2.
 
-This option enables «zfs-scrub-monthly@ditana-root.timer» from zfs-utils, which runs «zpool scrub» on the pool «ditana-root» once a month. A run missed while the computer was off is caught up after the next boot; a run that falls due while the computer runs on battery power is skipped. A scrub still running at shutdown is paused and continues with the next monthly run. ZFS gives regular reads and writes precedence over a scrub, but a scrub reads the whole pool, so the drive stays busy for a while.
+This option enables «ditana-zfs-scrub.timer», which once a month runs «zpool scrub» on every pool that is imported at that moment: the pool Ditana is installed on, a pool added later such as a second SSD, the pool of a data disk imported again with «zpool import» after a reinstallation, and the pool of a USB disk that happens to be attached. Each pool is scrubbed by its own «zfs-scrub@<pool>.service» from zfs-utils, all of them at the same time. A run missed while the computer was off is caught up after the next boot; a run that falls due while the computer runs on battery power is skipped. A scrub still running at shutdown is paused and continues with the next monthly run. ZFS gives regular reads and writes precedence over a scrub, but a scrub reads the whole pool, so the drive stays busy for a while.
+
+A pool is left out, with a line in the journal («journalctl -u ditana-zfs-scrub») that names the reason, if a resilver, a rebuild or an error scrub («zpool scrub -e») is running on it, or an error scrub is paused, during which ZFS starts no scrub; if its health, as «zpool status» shows it, is neither ONLINE nor DEGRADED, as after ZFS has suspended the pool because its USB disk was unplugged without «zpool export»; or if it is imported read-only. A pool can also leave itself out: «zpool set org.ditana:scrub=off <pool>» keeps it out, and «zpool set org.ditana:scrub= <pool>» takes it back in. The property is stored in the pool itself, so the choice stays with the pool across a reinstallation and on another Ditana machine.
 """ \
   spdx-identifiers="CDDL" \
   available="`zfs-filesystem`" \
   default-value="`zfs-filesystem`" {
-    chroot-script "systemctl enable zfs-scrub-monthly@ditana-root.timer"
+    files "/etc/systemd/system/ditana-zfs-scrub.timer" \
+          "/etc/systemd/system/ditana-zfs-scrub.service" \
+          "/usr/lib/ditana/zpool-maintenance"
+    chroot-script "systemctl enable ditana-zfs-scrub.timer"
   }
 
 - name="enable-zfs-zed" \

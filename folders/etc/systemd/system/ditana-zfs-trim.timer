@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly zpool trim of every imported ZFS pool
+Documentation=man:zpool-trim(8) file:/usr/lib/ditana/zpool-maintenance
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

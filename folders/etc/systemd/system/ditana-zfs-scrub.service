@@ -1,0 +1,15 @@
+[Unit]
+Description=Start zpool scrub on every imported ZFS pool
+Documentation=man:zpool-scrub(8) file:/usr/lib/ditana/zpool-maintenance
+Requires=zfs.target
+After=zfs.target
+ConditionACPower=true
+ConditionPathIsDirectory=/sys/module/zfs
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/ditana/zpool-maintenance scrub
+# The script only asks zpool and starts units, which takes seconds. A zpool
+# query that hangs fails the run instead of keeping the service activating,
+# where every later run of the timer would merge into it.
+TimeoutStartSec=15min

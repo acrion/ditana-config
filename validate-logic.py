@@ -6136,6 +6136,868 @@ if sudoers_read_errors:
     errors = True
 
 # ---------------------------------------------------------------------------
+# The weekly TRIM and the monthly scrub of every imported ZFS pool.
+#
+# enable-zfs-trim and enable-zfs-scrub each enable a timer whose service runs
+# /usr/lib/ditana/zpool-maintenance with "trim" or "scrub". The script starts
+# zfs-trim@POOL.service or zfs-scrub@POOL.service of zfs-utils for every pool
+# that is imported at that moment, and leaves out a pool that asks for it or
+# whose unit could not do its work. The checks run it with stand-ins for zpool
+# and systemctl on a PATH that holds nothing but them and bash, so that no
+# check can trim or scrub a pool, or start a unit, on the machine that runs
+# them.
+# ---------------------------------------------------------------------------
+
+ZPOOL_MAINTENANCE = '/usr/lib/ditana/zpool-maintenance'
+
+# Each operation, the setting that enables it, and when its timer runs.
+ZPOOL_OPERATIONS = (("trim", "enable-zfs-trim", "weekly"), ("scrub", "enable-zfs-scrub", "monthly"))
+
+# The duration a run of zpool-maintenance may take before a check considers it
+# stalled. Every call of a stand-in starts a Python interpreter, and a run
+# makes two or three calls for each pool.
+ZPOOL_MAINTENANCE_TIMEOUT = 30
+
+# A unit of zfs-utils that trims or scrubs a single pool, or the timer of one.
+ZPOOL_UNIT_OF_ONE_POOL_RE = re.compile(r"\bzfs-(?:trim|scrub)(?:-weekly|-monthly)?@")
+
+# What the stand-in for zpool writes to stderr where a query fails as a whole.
+ZPOOL_FAILURE = "internal error: Input/output error"
+
+# What zpool reports in place of each property of a vdev that has no ZAP of its
+# own (EINVAL from vdev_prop_get), and of a drive that the kernel no longer
+# finds, as one detached while zpool asks about it (ENOENT from
+# zfs_ioc_vdev_get_props).
+ZPOOL_NO_ZAP = "invalid argument for this pool operation"
+ZPOOL_NO_SUCH_VDEV = "no such pool or dataset"
+
+# The stand-in for zpool, which serves the pools of a scenario; see
+# zpool_maintenance_run.
+ZPOOL_STAND_IN = r'''#!PYTHON -IS
+import json, os, signal, sys
+
+args = sys.argv[1:]
+with open(os.environ["STUB_ZPOOL_LOG"], "a") as f:
+    f.write(json.dumps(args) + "\n")
+with open(os.environ["STUB_ZPOOL_SCENARIO"]) as f:
+    scenario = json.load(f)
+pools = {pool["name"]: pool for pool in scenario["pools"]}
+
+
+def complain(line):
+    print(line, file=sys.stderr)
+    with open(os.environ["STUB_ZPOOL_STDERR"], "a") as f:
+        f.write(line + "\n")
+
+
+def refuse(message):
+    complain(f"stand-in zpool: {message}")
+    sys.exit(2)
+
+
+def pool_named(name, query):
+    if name not in pools:
+        complain(f"cannot open '{name}': no such pool")
+        sys.exit(1)
+    if query in pools[name]["fails"]:
+        complain(scenario["failure"])
+        sys.exit(1)
+    if query in pools[name]["killed"]:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return pools[name]
+
+
+if len(args) == 4 and args[:3] == ["list", "-H", "-o"]:
+    if scenario["list_fails"]:
+        complain(scenario["failure"])
+        sys.exit(1)
+    for pool in scenario["pools"]:
+        row = []
+        for column in args[3].split(","):
+            if column in ("name", "health", "readonly"):
+                row.append(pool[column])
+            elif ":" in column:
+                row.append(pool["properties"].get(column, "-"))
+            else:
+                refuse(f"no column {column} here")
+        print("\t".join(row))
+elif len(args) == 7 and args[:3] == ["get", "-H", "-o"] and args[6] == "all-vdevs":
+    columns, properties = args[3].split(","), args[4].split(",")
+    if not set(columns) <= {"name", "property", "value", "source"}:
+        refuse(f"no column {args[3]} here")
+    if not set(properties) <= {"trim_support", "state", "parent"}:
+        refuse(f"no vdev property {args[4]} here")
+    pool = pool_named(args[5], "get")
+    # zpool asks each vdev first for the width of its name and of each column
+    # without a fixed one, which the numeric state has, then for the values.
+    asked = ["name"] + [name for name in properties if name != "state"] + properties
+    for vdev in pool["vdevs"]:
+        if "error" in vdev:
+            for name in asked:
+                complain(f"cannot get vdev property {name} from {vdev['name']} in {pool['name']}: {vdev['error']}")
+            continue
+        for name in properties:
+            fields = {"name": vdev["name"], "property": name, "value": vdev[name], "source": "-"}
+            print("\t".join(fields[column] for column in columns))
+elif len(args) == 2 and args[0] == "status":
+    pool = pool_named(args[1], "status")
+    print(f"  pool: {pool['name']}\n state: {pool['health']}")
+    for line in pool["scan"]:
+        print(line)
+    print("config:\n\n\tNAME        STATE     READ WRITE CKSUM")
+    print(f"\t{pool['name']}  {pool['health']}       0     0     0")
+    for vdev in pool["tree"]:
+        print(f"\t  {vdev['name']}  {vdev['state']}       0     0     0")
+    print("\nerrors: No known data errors")
+else:
+    refuse(f"unexpected arguments {args}")
+'''
+
+# The stand-in for systemctl: it logs its arguments and fails for the units
+# named in STUB_SYSTEMCTL_FAILS, without a word, so that the only line naming
+# such a unit is that of zpool-maintenance.
+SYSTEMCTL_STAND_IN = r'''#!PYTHON -IS
+import json, os, sys
+
+args = sys.argv[1:]
+with open(os.environ["STUB_SYSTEMCTL_LOG"], "a") as f:
+    f.write(json.dumps(args) + "\n")
+sys.exit(1 if set(args) & set(os.environ["STUB_SYSTEMCTL_FAILS"].split()) else 0)
+'''
+
+
+def zpool_drive(name, trim="on", state="ONLINE", error=None):
+    """A drive, a leaf vdev, with its trim_support and its state, or with the ERROR that zpool reports for each of its properties instead."""
+    drive = {"name": name, "trim_support": trim, "state": state}
+    if error is not None:
+        drive["error"] = error
+    return drive
+
+
+def zpool_pool(name, tree, health="ONLINE", readonly="off", properties=None, cache=(), spares=(), root_zap=True,
+               scan=("  scan: none requested",), fails=(), killed=()):
+    """A pool as the stand-in for zpool serves it.
+
+    TREE is the vdev tree below the root: drives from zpool_drive() and inner
+    vdevs as (name, children), such as ("mirror-0", [...]) or ("spare-0",
+    [...]); a drive right in TREE stands for a single disk, a log, special
+    or dedup vdev alike. CACHE and SPARES name the cache devices and the hot
+    spares. «zpool get ... all-vdevs» goes through the root, the spares, the
+    cache devices, then the tree, depth first (for_each_vdev_cb in
+    libzutil). The root and an inner vdev have no trim_support, only a leaf
+    has one, and a vdev of the tree has a parent, the pool's name right
+    below the root, whereas the root has none; zpool prints "-" for a value
+    that a vdev lacks.
+
+    A vdev reports its properties only where it has a ZAP of its own
+    (vdev_prop_get_objid in vdev.c). ZFS creates those for the vdevs of the
+    tree (vdev_construct_zaps), and for the root only with
+    feature@vdev_zaps_v2, which a pool created before OpenZFS 2.2 lacks until
+    «zpool upgrade», as does one whose compatibility property leaves it out,
+    such as grub2-2.12 for a boot pool (ROOT_ZAP false). So a cache device
+    and a spare that has not stepped in for a drive have none. For such a
+    vdev zpool prints no row; it writes "cannot get vdev property PROPERTY
+    from VDEV in POOL: invalid argument for this pool operation" to stderr
+    for each query it makes, first for the width of the columns, the name
+    and each property but the numeric state, then for the value of each
+    property, and still ends with 0. That is what zpool 2.4.4 writes when
+    the kernel answers with EINVAL, as found by forcing that answer on
+    lzc_get_vdev_prop with gdb. A spare that has stepped in is a leaf below
+    spare-N, and zpool finds it there under its name also where it goes
+    through the spares (zpool_find_vdev searches the tree first), so both of
+    its rows hold the values of that leaf.
+
+    SCAN holds the lines of «zpool status» between its state and its config:
+    the reason, the scan, a removal and a RAID-Z expansion. FAILS names the
+    queries that fail for this pool as a whole, "get" or "status", KILLED
+    those during which zpool is killed without a word, as by the OOM killer,
+    and PROPERTIES holds its user properties.
+    """
+    tree_vdevs = []
+
+    def add(node, parent):
+        if isinstance(node, tuple):
+            inner, children = node
+            tree_vdevs.append({"name": inner, "trim_support": "-", "state": "ONLINE", "parent": parent})
+            for child in children:
+                add(child, inner)
+        else:
+            tree_vdevs.append(dict(node, parent=parent))
+
+    for node in tree:
+        add(node, name)
+    in_tree = {vdev["name"]: vdev for vdev in tree_vdevs}
+    vdevs = [{"name": "root-0", "trim_support": "-", "state": "ONLINE", "parent": "-"} if root_zap
+             else {"name": "root-0", "error": ZPOOL_NO_ZAP}]
+    vdevs += [dict(in_tree[spare]) if spare in in_tree else {"name": spare, "error": ZPOOL_NO_ZAP}
+              for spare in spares]
+    vdevs += [{"name": device, "error": ZPOOL_NO_ZAP} for device in cache]
+    vdevs += tree_vdevs
+    return {"name": name, "health": health, "readonly": readonly, "properties": dict(properties or {}),
+            "vdevs": vdevs, "tree": tree_vdevs, "scan": list(scan), "fails": list(fails), "killed": list(killed)}
+
+
+def zpool_maintenance_run(workdir, args, pools, list_fails=False, failing_units=()):
+    """Runs zpool-maintenance with ARGS against the stand-ins for zpool and systemctl, zpool holding POOLS.
+
+    PATH holds the stand-ins and bash, which the #! line of the script looks
+    for, and nothing else, so that the script can reach no other program;
+    the environment holds nothing but what the stand-ins read. The stand-in
+    for zpool serves POOLS, from zpool_pool(), to «zpool list -H -o COLUMNS»,
+    «zpool get -H -o COLUMNS PROPERTIES POOL all-vdevs» and «zpool status
+    POOL», in the formats of zpool 2.4. It fails «zpool list» where
+    LIST_FAILS is set and a query of a pool where its FAILS names it, with
+    the line ZPOOL_FAILURE and status 1, kills itself during a query that
+    KILLED names, and refuses any other call with status 2, «zpool trim»
+    among them. The stand-in for systemctl fails for the units in
+    FAILING_UNITS. Both log every call.
+
+    Returns the exit status, stderr, the lines of stdout and stderr together,
+    which both go to the journal, the calls of each stand-in, as lists of
+    arguments, and the lines that the stand-in for zpool wrote to stderr, or
+    None if the run did not end within ZPOOL_MAINTENANCE_TIMEOUT seconds.
+    """
+    root = tempfile.mkdtemp(dir=workdir)
+    bin_dir = os.path.join(root, "bin")
+    os.mkdir(bin_dir)
+    for name, source in (("zpool", ZPOOL_STAND_IN), ("systemctl", SYSTEMCTL_STAND_IN)):
+        write_file(os.path.join(bin_dir, name), source.replace("PYTHON", sys.executable, 1))
+        os.chmod(os.path.join(bin_dir, name), 0o755)
+    os.symlink(shutil.which("bash"), os.path.join(bin_dir, "bash"))
+    scenario = os.path.join(root, "scenario.json")
+    write_file(scenario, json.dumps({"pools": list(pools), "list_fails": list_fails, "failure": ZPOOL_FAILURE}))
+    logs = {name: os.path.join(root, f"{name}.log") for name in ("zpool", "zpool-stderr", "systemctl")}
+    env = {"PATH": bin_dir, "STUB_ZPOOL_SCENARIO": scenario, "STUB_ZPOOL_LOG": logs["zpool"],
+           "STUB_ZPOOL_STDERR": logs["zpool-stderr"], "STUB_SYSTEMCTL_LOG": logs["systemctl"],
+           "STUB_SYSTEMCTL_FAILS": " ".join(failing_units)}
+    try:
+        res = subprocess.run([repo_path(ZPOOL_MAINTENANCE)] + list(args), env=env, stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=ZPOOL_MAINTENANCE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None
+    return {
+        "status": res.returncode,
+        "stderr": res.stderr,
+        "lines": res.stdout.splitlines() + res.stderr.splitlines(),
+        "zpool": [json.loads(line) for line in read_lines(logs["zpool"])],
+        "zpool_stderr": read_lines(logs["zpool-stderr"]),
+        "systemctl": [json.loads(line) for line in read_lines(logs["systemctl"])],
+    }
+
+
+def zpool_query(call):
+    """Whether CALL, the arguments of a call of zpool, is one of the three queries that zpool-maintenance makes."""
+    return ((len(call) == 4 and call[:3] == ["list", "-H", "-o"])
+            or (len(call) == 7 and call[:3] == ["get", "-H", "-o"] and call[6] == "all-vdevs")
+            or (len(call) == 2 and call[0] == "status"))
+
+
+def zpool_queries_naming(run, pools):
+    """The calls of zpool in RUN that ask about one of POOLS by its name, which «zpool list» does not."""
+    return [call for call in run["zpool"] if any(pool in call[1:] for pool in pools)]
+
+
+def expect_zpool_run(label, run, op, started, out_errors, status=0, named=None):
+    """Compares RUN, a run of «zpool-maintenance OP», with what LABEL expects.
+
+    STARTED are the pools for which the run calls systemctl, each as
+    «systemctl start --no-block zfs-OP@POOL.service» with the pool's name in
+    the unit name as it stands; systemctl takes --no-block wherever it stands
+    among the words. NAMED maps a pool to the words that the one line of
+    the run naming it has to hold. STATUS is the exit status, and where it
+    is 0, the run writes nothing to stderr. Every line that the stand-in for
+    zpool writes to stderr reaches the journal, in its order, except those
+    for a vdev without a ZAP of its own, none of which may: the one is what
+    zpool has to say about a failure, the other tells of none (see
+    zpool_pool). A call of zpool other than the queries of the script, such
+    as a «zpool trim» of its own, is a fault: the work belongs to the units
+    of zfs-utils.
+    """
+    if run is None:
+        out_errors.append(f"❌ zpool-maintenance {op}, {label}: did not end within {ZPOOL_MAINTENANCE_TIMEOUT} s.")
+        return
+    prefix, suffix = f"zfs-{op}@", ".service"
+    units, odd = [], []
+    for call in run["systemctl"]:
+        words = [word for word in call if not word.startswith("-")]
+        if ({word for word in call if word.startswith("-")} == {"--no-block"} and len(words) == 2
+                and words[0] == "start" and words[1].startswith(prefix) and words[1].endswith(suffix)):
+            units.append(words[1][len(prefix):-len(suffix)])
+        else:
+            odd.append(call)
+    if odd:
+        out_errors.append(f"❌ zpool-maintenance {op}, {label}: called systemctl as {odd!r}; expected nothing but "
+                          f"«systemctl start --no-block {prefix}POOL{suffix}».")
+    if sorted(units) != sorted(started):
+        out_errors.append(f"❌ zpool-maintenance {op}, {label}: started the units of {sorted(units)!r}; expected "
+                          f"those of {sorted(started)!r}.")
+    if run["status"] != status:
+        out_errors.append(f"❌ zpool-maintenance {op}, {label}: exit status {run['status']}, expected {status}; it "
+                          f"printed {run['lines']!r}.")
+    elif status == 0 and run["stderr"]:
+        out_errors.append(f"❌ zpool-maintenance {op}, {label}: wrote {run['stderr']!r} to stderr, although nothing "
+                          f"failed.")
+    journal = run["stderr"].splitlines()
+    no_zap = [line for line in run["zpool_stderr"] if line.endswith(f": {ZPOOL_NO_ZAP}")]
+    leaked = sorted({line for line in no_zap if line in journal})
+    if leaked:
+        out_errors.append(f"❌ zpool-maintenance {op}, {label}: passed on {leaked!r}, which zpool writes for a vdev "
+                          f"without a ZAP of its own and which tells of no failure.")
+    said = [line for line in run["zpool_stderr"] if line not in no_zap]
+    remaining = iter(journal)
+    if not all(line in remaining for line in said):
+        out_errors.append(f"❌ zpool-maintenance {op}, {label}: did not pass on what zpool wrote to stderr, {said!r}, "
+                          f"in its order; it wrote {journal!r}.")
+    for pool, words in (named or {}).items():
+        naming = [line for line in run["lines"] if pool in line]
+        if len(naming) != 1 or not all(word in naming[0] for word in words):
+            out_errors.append(f"❌ zpool-maintenance {op}, {label}: names pool {pool} in {naming!r}; expected one "
+                              f"line holding {words!r}.")
+    stray = [call for call in run["zpool"] if not zpool_query(call)]
+    if stray:
+        out_errors.append(f"❌ zpool-maintenance {op}, {label}: called zpool as {stray!r}; it is to do nothing but "
+                          f"ask, and leave the work to the units of zfs-utils.")
+
+
+def check_zpool_maintenance_every_pool(workdir, out_errors):
+    """Every imported pool gets its unit of zfs-utils, started without waiting for it, under its own name.
+
+    enable-zfs-trim and enable-zfs-scrub used to enable the timers of
+    zfs-utils for ditana-root alone, at the installation: a second SSD, the
+    pool of a data disk imported again after a reinstallation, or a USB disk
+    with cachefile=none got neither a trim nor a scrub, and nothing showed
+    it. The script asks «zpool list» when it runs, so it covers whatever is
+    imported then, and it starts the units with --no-block, so that the pools
+    run at the same time. A unit hands its instance name to zpool as it
+    stands (%i): a dash, a dot, a colon or an underscore, which ZFS allows in
+    a pool name and a unit name can hold, goes in unescaped, whereas
+    systemd-escape would turn the dash into \\x2d, and zpool would look for a
+    pool of that name.
+    """
+    names = ["ditana-root", "data.2", "usb:backup_1"]
+    pools = [zpool_pool(name, [zpool_drive(f"nvme-{number}")]) for number, name in enumerate(names)]
+    for op, _, _ in ZPOOL_OPERATIONS:
+        expect_zpool_run("three pools", zpool_maintenance_run(workdir, [op], pools), op, names, out_errors)
+
+
+def check_zpool_maintenance_without_pools(workdir, out_errors):
+    """With no pool imported, the script starts nothing and ends with 0, without a word on stderr.
+
+    A pool that is not imported when the timer fires, such as one on a USB
+    disk that is not attached, is no failure: the script never learns of
+    it, and where there is no pool at all, there is nothing to report.
+    """
+    for op, _, _ in ZPOOL_OPERATIONS:
+        expect_zpool_run("no pool", zpool_maintenance_run(workdir, [op], []), op, [], out_errors)
+
+
+def check_zpool_maintenance_opt_out(workdir, out_errors):
+    """A pool whose org.ditana:trim or org.ditana:scrub is off is left out of that operation alone, with a line naming the property.
+
+    The pool leaves itself out with «zpool set org.ditana:trim=off POOL», as
+    the long-description of each setting explains: the property is stored
+    in the pool, so the choice goes with the pool into a reinstallation and
+    to another machine, where a choice in the installer or a file in /etc
+    would be lost. Only the value off counts, as the long-description says:
+    on, false and a property that is not set ("-") leave the pool in, and
+    the property of the other operation does not count.
+    """
+    pools = [
+        zpool_pool("alpha", [zpool_drive("nvme-a")], properties={"org.ditana:trim": "off"}),
+        zpool_pool("bravo", [zpool_drive("nvme-b")], properties={"org.ditana:scrub": "off"}),
+        zpool_pool("charlie", [zpool_drive("nvme-c")], properties={"org.ditana:trim": "on",
+                                                                    "org.ditana:scrub": "false"}),
+        zpool_pool("delta", [zpool_drive("nvme-d")]),
+    ]
+    for op, out, kept in (("trim", "alpha", ["bravo", "charlie", "delta"]),
+                          ("scrub", "bravo", ["alpha", "charlie", "delta"])):
+        expect_zpool_run(f"{out} with org.ditana:{op}=off", zpool_maintenance_run(workdir, [op], pools), op, kept,
+                         out_errors, named={out: [f"org.ditana:{op}"]})
+
+
+def check_zpool_maintenance_unusable_pools(workdir, out_errors):
+    """A pool that is neither ONLINE nor DEGRADED, or imported read-only, is left out with a line and asked nothing more; a DEGRADED one goes through.
+
+    ZFS refuses trim, scrub and wait on a pool whose I/O is suspended, as
+    after its USB disk was pulled without «zpool export», and on a pool
+    imported read-only (POOL_CHECK_SUSPENDED and POOL_CHECK_READONLY in
+    zfs_ioctl.c): its unit would stand as failed at every run. Such a pool
+    is asked nothing after «zpool list»: whatever zpool could tell about its
+    drives or its scans, the pool would stay out, so the one line naming the
+    reason is all the run has to say about it, and no query about it can
+    fail the run. A DEGRADED pool goes through: a scrub shows what is
+    damaged there, and what a trim covers there is up to
+    check_zpool_trim_drives.
+    """
+    pools = [
+        zpool_pool("echo", [zpool_drive("usb-e")], health="SUSPENDED"),
+        zpool_pool("foxtrot", [zpool_drive("usb-f")], health="FAULTED"),
+        zpool_pool("golf", [zpool_drive("usb-g")], health="UNAVAIL"),
+        zpool_pool("hotel", [zpool_drive("nvme-h")], readonly="on"),
+        zpool_pool("india", [("mirror-0", [zpool_drive("nvme-i1"), zpool_drive("nvme-i2", state="DEGRADED")])],
+                   health="DEGRADED"),
+    ]
+    named = {"echo": ["SUSPENDED"], "foxtrot": ["FAULTED"], "golf": ["UNAVAIL"], "hotel": ["read-only"]}
+    for op, _, _ in ZPOOL_OPERATIONS:
+        run = zpool_maintenance_run(workdir, [op], pools)
+        expect_zpool_run("pools that ZFS cannot work on", run, op, ["india"], out_errors, named=named)
+        asked = [] if run is None else zpool_queries_naming(run, named)
+        if asked:
+            out_errors.append(f"❌ zpool-maintenance {op}: asked zpool {asked!r} about a pool that it leaves out "
+                              f"for its health or because it is read-only.")
+
+
+def check_zpool_trim_drives(workdir, out_errors):
+    """A trim leaves out a pool in which a drive that «zpool trim POOL» covers lacks TRIM or cannot be written, with a line naming each such drive once and no other; what zpool writes about vdevs without a ZAP stays out of the journal.
+
+    «zpool trim POOL» covers every leaf of the vdev tree
+    (zpool_collect_leaves in libzfs): the drives of log, special and dedup
+    vdevs, and a hot spare that has stepped in for a drive, which is a leaf
+    below spare-N, but no cache device and no spare that has not stepped
+    in. The kernel refuses to trim a drive that it cannot write to, OFFLINE,
+    FAULTED, UNAVAIL or REMOVED (spa_vdev_trim_impl), and since OpenZFS 2.4
+    the command fails as well on a drive without TRIM, even where the other
+    drives have it (openzfs/zfs#18181): a hard disk, an SSD behind a USB
+    adapter that does not pass TRIM on, or a virtual disk without discard,
+    also where such a drive has stepped in as a spare for an SSD.
+    zfs-trim@POOL.service would then stand as failed every week. A drive
+    that ZFS no longer reaches keeps the trim_support it had when it was
+    opened, so its state counts rather than its trim_support. A drive that
+    is DEGRADED from too many errors can still be written to and is
+    trimmed, and an inner vdev, which has no trim_support, counts for
+    nothing. zpool lists a spare that has stepped in twice, as a spare and
+    as a leaf, and the line names it once.
+
+    zpool lists no values for a cache device, a spare that has not stepped
+    in and the root of a pool without feature@vdev_zaps_v2, which have no
+    ZAP (see zpool_pool), but writes a line to stderr for each property it
+    asks of them, and still ends with 0. Such a pool is trimmed like any
+    other, and none of those lines may reach the journal: a pool with an
+    L2ARC or a spare would leave half a dozen of them per device at every
+    run, among the lines that the long-description points to for the
+    reasons a pool is left out.
+    """
+    pools = [
+        zpool_pool("juliett", [zpool_drive("nvme-j")]),
+        zpool_pool("kilo", [zpool_drive("ata-hdd-k", trim="off")]),
+        zpool_pool("lima", [("mirror-0", [zpool_drive("ata-hdd-l1", trim="off"), zpool_drive("ata-hdd-l2", trim="off")]),
+                            zpool_drive("nvme-log-l")]),
+        zpool_pool("mike", [("mirror-0", [zpool_drive("nvme-m1"), zpool_drive("nvme-m2", state="UNAVAIL")])],
+                   health="DEGRADED"),
+        zpool_pool("november", [("mirror-0", [zpool_drive("nvme-n1"), zpool_drive("nvme-n2", state="OFFLINE")])],
+                   health="DEGRADED"),
+        zpool_pool("oscar", [("raidz1-0", [zpool_drive("nvme-o1"), zpool_drive("nvme-o2", state="FAULTED"),
+                                           zpool_drive("nvme-o3", state="REMOVED")])], health="DEGRADED"),
+        zpool_pool("papa", [("mirror-0", [zpool_drive("nvme-p1"), zpool_drive("nvme-p2", state="DEGRADED")])],
+                   health="DEGRADED"),
+        zpool_pool("quebec", [zpool_drive("nvme-q")], cache=["usb-stick-q"], spares=["ata-spare-q"]),
+        zpool_pool("romeo", [("raidz1-0", [zpool_drive("nvme-r1"), zpool_drive("nvme-r2"), zpool_drive("nvme-r3")])]),
+        # A hard disk that has stepped in for a DEGRADED SSD, and an SSD that has.
+        zpool_pool("sigma", [("mirror-0", [zpool_drive("nvme-sigma1"),
+                                           ("spare-0", [zpool_drive("nvme-sigma2", state="DEGRADED"),
+                                                        zpool_drive("ata-hdd-sigma", trim="off")])])],
+                   health="DEGRADED", spares=["ata-hdd-sigma"]),
+        zpool_pool("theta", [("mirror-0", [zpool_drive("nvme-theta1"),
+                                           ("spare-0", [zpool_drive("nvme-theta2", state="DEGRADED"),
+                                                        zpool_drive("nvme-theta-spare")])])],
+                   health="DEGRADED", spares=["nvme-theta-spare"]),
+        zpool_pool("kappa", [zpool_drive("nvme-kappa")], root_zap=False),
+    ]
+    named = {
+        "kilo": (["ata-hdd-k", "TRIM"], []),
+        "lima": (["ata-hdd-l1", "ata-hdd-l2", "TRIM"], ["nvme-log-l"]),
+        "mike": (["nvme-m2", "UNAVAIL"], ["nvme-m1"]),
+        "november": (["nvme-n2", "OFFLINE"], ["nvme-n1"]),
+        "oscar": (["nvme-o2", "FAULTED", "nvme-o3", "REMOVED"], ["nvme-o1"]),
+        "sigma": (["ata-hdd-sigma", "TRIM"], ["nvme-sigma1", "nvme-sigma2"]),
+    }
+    run = zpool_maintenance_run(workdir, ["trim"], pools)
+    expect_zpool_run("drives", run, "trim", ["juliett", "kappa", "papa", "quebec", "romeo", "theta"], out_errors,
+                     named={pool: words for pool, (words, _) in named.items()})
+    for pool, (_, fine) in named.items():
+        for line in [] if run is None else [line for line in run["lines"] if pool in line]:
+            if any(drive in line for drive in fine):
+                out_errors.append(f"❌ zpool-maintenance trim names a drive that can be trimmed in its line "
+                                  f"about pool {pool}: {line!r}.")
+            if pool == "sigma" and line.count("ata-hdd-sigma") != 1:
+                out_errors.append(f"❌ zpool-maintenance trim does not name the spare that has stepped in exactly "
+                                  f"once, although zpool lists it twice: {line!r}.")
+
+
+def check_zpool_trim_removal_expansion(workdir, out_errors):
+    """A trim leaves out a pool from which «zpool remove» evacuates a vdev, or whose RAID-Z vdev is being expanded, with a line; a removal that is done or canceled and an expansion that is done hold nothing up, and a scrub goes on beside both.
+
+    Until the removal or the expansion is done, the kernel refuses to trim
+    the drives below that vdev (EBUSY in spa_vdev_trim_impl), «zpool trim
+    POOL» fails, and zfs-trim@POOL.service would stand as failed. «zpool
+    status» shows the one as "Evacuation of VDEV in progress since" and the
+    other as "expansion of VDEV in progress since", also while the expansion
+    waits for a resilver, which is still an expansion in progress. A scrub
+    runs during both, so they do not hold it up.
+    """
+    drives = [zpool_drive("nvme-1"), zpool_drive("nvme-2")]
+    raidz = [("raidz1-0", [zpool_drive(f"nvme-{number}") for number in range(1, 5)])]
+    pools = [
+        zpool_pool("lambda", drives, scan=(
+            "  scan: none requested",
+            "remove: Evacuation of /dev/disk/by-id/nvme-2-part1 in progress since Sun Dec  6 10:00:00 2026",
+            "\t12.0G copied out of 100G at 50.0M/s, 12.00% done, 0h29m to go")),
+        zpool_pool("mu", raidz, scan=(
+            "  scan: none requested",
+            "expand: expansion of raidz1-0 in progress since Sun Dec  6 10:00:00 2026",
+            "\t1.20T / 2.40T copied at 100M/s, 50.00% done, 03:20:00 to go")),
+        zpool_pool("nu", raidz, scan=(
+            "  scan: none requested",
+            "expand: expansion of raidz1-0 in progress since Sun Dec  6 10:00:00 2026",
+            "\t1.20T / 2.40T copied at 100M/s, 50.00% done, paused for resilver or clear")),
+        zpool_pool("xi", drives, scan=(
+            "  scan: none requested",
+            "remove: Removal of vdev 1 copied 100G in 0h32m, completed on Sun Dec  6 10:32:00 2026",
+            "\t1.23M memory used for removed device mappings")),
+        zpool_pool("omicron", drives, scan=(
+            "  scan: none requested",
+            "remove: Removal of /dev/disk/by-id/nvme-2-part1 canceled on Sun Dec  6 10:10:00 2026")),
+        zpool_pool("pi", raidz, scan=(
+            "  scan: none requested",
+            "expand: expanded raidz1-0 copied 2.40T in 06:40:00, on Sun Dec  6 16:40:00 2026")),
+    ]
+    expect_zpool_run("removal and expansion", zpool_maintenance_run(workdir, ["trim"], pools), "trim",
+                     ["omicron", "pi", "xi"], out_errors,
+                     named={"lambda": ["removed"], "mu": ["expanded"], "nu": ["expanded"]})
+    expect_zpool_run("removal and expansion", zpool_maintenance_run(workdir, ["scrub"], pools), "scrub",
+                     [pool["name"] for pool in pools], out_errors)
+
+
+# What «zpool status» shows while a resilver runs, and while a sequential
+# rebuild of mirror-0 runs.
+ZPOOL_STATUS_RESILVERING = (
+    "status: One or more devices is currently being resilvered.  The pool will",
+    "\tcontinue to function, possibly in a degraded state.",
+    "action: Wait for the resilver to complete.",
+)
+ZPOOL_STATUS_PROGRESS = (
+    "\t1.20T / 1.62T scanned at 1.10G/s, 900G / 1.62T issued at 800M/s",
+    "\t450G resilvered, 55.43% done, 00:15:00 to go",
+)
+
+
+def check_zpool_scrub_scans(workdir, out_errors):
+    """A scrub leaves out a pool on which a resilver, a rebuild or an error scrub is in progress, with a line; no other scan holds it up, and a trim goes on beside them.
+
+    ZFS refuses to start a scrub while a resilver or a sequential rebuild
+    runs, and while an error scrub («zpool scrub -e») runs or is paused
+    (EBUSY from dsl_scan_setup_check in dsl_scan.c). zfs-scrub@POOL.service
+    would stand as failed then, except during an error scrub that runs: it
+    takes the "error scrub in progress" there for a scrub, waits for it with
+    «zpool wait -t scrub», which does not count an error scrub and returns
+    at once, and ends without a scrub. «zpool status» shows a healing
+    resilver as "resilver in progress since", a sequential rebuild of a vdev
+    as "resilver (VDEV) in progress since", and an error scrub as "error
+    scrub in progress since" or, paused, "error scrub paused since". A
+    finished resilver or rebuild ("resilvered"), an error scrub that is done
+    or canceled, and a scrub that is running or paused hold nothing up: the
+    unit of zfs-utils waits for a running scrub and resumes a paused one,
+    which is how a scrub paused at shutdown goes on with the next run. A
+    trim runs beside all of them, and a scrub does not ask whether the
+    drives support TRIM: a hard disk is scrubbed like any other.
+    """
+    mirror = [("mirror-0", [zpool_drive("nvme-s1"), zpool_drive("nvme-s2")])]
+    pools = [
+        zpool_pool("sierra", mirror, scan=ZPOOL_STATUS_RESILVERING
+                   + ("  scan: resilver in progress since Sun Dec  6 10:00:00 2026",) + ZPOOL_STATUS_PROGRESS),
+        zpool_pool("tango", mirror, scan=ZPOOL_STATUS_RESILVERING
+                   + ("  scan: resilver (mirror-0) in progress since Sun Dec  6 10:00:00 2026",)
+                   + ZPOOL_STATUS_PROGRESS),
+        zpool_pool("uniform", mirror,
+                   scan=("  scan: resilvered 450G in 00:30:00 with 0 errors on Sun Dec  6 10:30:00 2026",)),
+        zpool_pool("victor", mirror,
+                   scan=("  scan: resilvered (mirror-0) 450G in 00:30:00 with 0 errors on Sun Dec  6 10:30:00 2026",)),
+        zpool_pool("whiskey", mirror, scan=("  scan: scrub in progress since Tue Dec  1 00:29:25 2026",
+                                            "\t900G / 1.62T scanned at 1.10G/s, 450G / 1.62T issued at 800M/s",
+                                            "\t0B repaired, 27.71% done, 00:25:00 to go")),
+        zpool_pool("xray", mirror, scan=("  scan: scrub paused since Tue Dec  1 00:40:00 2026",
+                                         "\tscrub started on Tue Dec  1 00:29:25 2026",
+                                         "\t900G / 1.62T scanned, 450G / 1.62T issued",
+                                         "\t0B repaired, 27.71% done")),
+        zpool_pool("yankee", [zpool_drive("ata-hdd-y", trim="off")]),
+        zpool_pool("zeta", mirror, scan=(" scrub: error scrub in progress since Sun Dec  6 10:00:00 2026",
+                                         "\t25.00% done, issued I/O for 3 error blocks")),
+        zpool_pool("phi", mirror, scan=(" scrub: error scrub paused since Sun Dec  6 10:00:02 2026",
+                                        "\terror scrub started on Sun Dec  6 10:00:00 2026",
+                                        "\t25.00% done, issued I/O for 3 error blocks")),
+        zpool_pool("iota", mirror,
+                   scan=(" scrub: scrubbed 12 error blocks in 0 days 00:00:05 on Sun Dec  6 10:00:05 2026",)),
+        zpool_pool("rho", mirror, scan=(" scrub: error scrub canceled on Sun Dec  6 10:00:03 2026",)),
+    ]
+    expect_zpool_run("scans", zpool_maintenance_run(workdir, ["scrub"], pools), "scrub",
+                     ["iota", "rho", "uniform", "victor", "whiskey", "xray", "yankee"], out_errors,
+                     named={"sierra": ["resilver"], "tango": ["resilver"], "zeta": ["error scrub"],
+                            "phi": ["error scrub"]})
+    busy = [pool for pool in pools if pool["name"] in ("sierra", "tango", "zeta", "phi")]
+    expect_zpool_run("resilver, rebuild and error scrub", zpool_maintenance_run(workdir, ["trim"], busy), "trim",
+                     [pool["name"] for pool in busy], out_errors)
+
+
+def check_zpool_maintenance_unit_names(workdir, out_errors):
+    """A pool whose name holds a blank ends the script with 1 and a line naming it, after the units of the other pools; org.ditana:trim=off keeps it out.
+
+    ZFS allows a blank in a pool name. zfs-trim@.service and
+    zfs-scrub@.service take the pool from their instance name, which cannot
+    hold a blank: systemctl would escape it to \\x20 and start a unit that
+    asks zpool for a pool of that name. So the script names the pool and
+    fails, so that «systemctl --failed» shows it, and the line names the
+    property that keeps such a pool out, which ends the failure.
+    """
+    for op, _, _ in ZPOOL_OPERATIONS:
+        other = zpool_pool("zulu-two", [zpool_drive("nvme-z2")])
+        blank = zpool_pool("zulu one", [zpool_drive("nvme-z1")])
+        expect_zpool_run("a blank in a pool name", zpool_maintenance_run(workdir, [op], [blank, other]), op,
+                         ["zulu-two"], out_errors, status=1, named={"zulu one": [f"org.ditana:{op}=off"]})
+        blank = zpool_pool("zulu one", [zpool_drive("nvme-z1")], properties={f"org.ditana:{op}": "off"})
+        expect_zpool_run("a blank in a pool name that is left out", zpool_maintenance_run(workdir, [op], [blank, other]),
+                         op, ["zulu-two"], out_errors, named={"zulu one": [f"org.ditana:{op}"]})
+
+
+def check_zpool_maintenance_failures(workdir, out_errors):
+    """Where a query of zpool or systemctl fails, the script still starts the units of all other pools, then ends with 1, with what zpool wrote and a line of its own naming the pool.
+
+    The failure shows in «systemctl --failed» as ditana-zfs-trim.service or
+    ditana-zfs-scrub.service, while one pool that cannot be handled holds up
+    no other. A pool whose drives or scans zpool cannot report is not
+    started, since its unit could fail as well, also where zpool says
+    nothing about it, as when it is killed. «zpool get ... all-vdevs»
+    ends with 0 even where it cannot get the values of a vdev, as for a
+    drive that is detached while zpool asks about it, which the kernel then
+    no longer finds: zpool writes a line for each property instead, and such
+    a line, unlike the one for a vdev without a ZAP (see
+    check_zpool_trim_drives), is a failure, which leaving out those lines
+    must not swallow. Without «zpool list» there is no pool to start, and
+    the line of the script says so beside the one from zpool.
+    """
+    pools = [zpool_pool(name, [zpool_drive(f"nvme-{name}")]) for name in ("amber", "brass", "coral")]
+    for op, _, _ in ZPOOL_OPERATIONS:
+        expect_zpool_run("systemctl fails for one unit",
+                         zpool_maintenance_run(workdir, [op], pools, failing_units=[f"zfs-{op}@brass.service"]),
+                         op, ["amber", "brass", "coral"], out_errors, status=1, named={"brass": []})
+        for query in ("get", "status") if op == "trim" else ("status",):
+            for how, label in (("fails", "fails"), ("killed", "is killed")):
+                failing = [dict(pool, **{how: [query]}) if pool["name"] == "brass" else pool for pool in pools]
+                expect_zpool_run(f"zpool {query} {label} for one pool", zpool_maintenance_run(workdir, [op], failing),
+                                 op, ["amber", "coral"], out_errors, status=1, named={"brass": []})
+        run = zpool_maintenance_run(workdir, [op], pools, list_fails=True)
+        expect_zpool_run("zpool list fails", run, op, [], out_errors, status=1)
+        if run is not None and not [line for line in run["stderr"].splitlines() if line != ZPOOL_FAILURE]:
+            out_errors.append(f"❌ zpool-maintenance {op}: wrote no line of its own to stderr when «zpool list» "
+                              f"failed, but {run['stderr']!r}.")
+    pools = [
+        zpool_pool("amber", [zpool_drive("nvme-amber")]),
+        zpool_pool("brass", [("mirror-0", [zpool_drive("nvme-brass1"),
+                                           zpool_drive("nvme-brass2", error=ZPOOL_NO_SUCH_VDEV)])]),
+        zpool_pool("coral", [zpool_drive("nvme-coral")], cache=["usb-stick-coral"]),
+    ]
+    run = zpool_maintenance_run(workdir, ["trim"], pools)
+    expect_zpool_run("zpool get cannot get the values of a drive", run, "trim", ["amber", "coral"], out_errors,
+                     status=1)
+    own = [] if run is None else [line for line in run["lines"]
+                                  if "brass" in line and line not in run["zpool_stderr"]]
+    if run is not None and len(own) != 1:
+        out_errors.append(f"❌ zpool-maintenance trim names pool brass, whose drive zpool could not get the values "
+                          f"of, in {own!r} besides the lines from zpool; expected one line.")
+
+
+def check_zpool_maintenance_arguments(workdir, out_errors):
+    """Anything but exactly one of trim and scrub ends the script with 2 and its usage, before it asks zpool anything.
+
+    Each service passes its operation as the only argument. A service that
+    passed it wrong, or none, would otherwise do something other than its
+    name says, or nothing at all, and pass.
+    """
+    pools = [zpool_pool("amber", [zpool_drive("nvme-amber")])]
+    for args in ([], [""], ["Trim"], ["--trim"], ["trim", "scrub"], ["scrub", "scrub"]):
+        run = zpool_maintenance_run(workdir, args, pools)
+        if run is None or run["status"] != 2 or run["zpool"] or run["systemctl"] or "usage:" not in run["stderr"]:
+            out_errors.append(f"❌ zpool-maintenance {shlex.join(args)}: expected exit status 2, the usage and no call "
+                              f"of zpool or systemctl, got {run!r}.")
+
+
+def unit_file_entries(path):
+    """The entries of the systemd unit file at PATH as {section: {key: [values]}}, without comments and blank lines.
+
+    A value that goes on in the next line after a backslash is not joined
+    with it; the unit files of Ditana have none.
+    """
+    entries, section = {}, None
+    with open(path) as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line[0] in "#;":
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = entries.setdefault(line[1:-1], {})
+            elif "=" in line and section is not None:
+                key, value = line.split("=", 1)
+                section.setdefault(key.strip(), []).append(value.strip())
+    return entries
+
+
+# The seconds that each unit of a systemd time span stands for (systemd.time(7)).
+SYSTEMD_TIME_UNITS = {
+    **dict.fromkeys(("us", "usec", "µs", "μs"), 1e-6),
+    **dict.fromkeys(("ms", "msec"), 1e-3),
+    **dict.fromkeys(("", "s", "sec", "second", "seconds"), 1),
+    **dict.fromkeys(("m", "min", "minute", "minutes"), 60),
+    **dict.fromkeys(("h", "hr", "hour", "hours"), 3600),
+    **dict.fromkeys(("d", "day", "days"), 86400),
+    **dict.fromkeys(("w", "week", "weeks"), 7 * 86400),
+    **dict.fromkeys(("M", "month", "months"), 2629800),
+    **dict.fromkeys(("y", "year", "years"), 31557600),
+}
+
+# The shortest time between two runs of a timer with OnCalendar= weekly or
+# monthly: a week, and February.
+ZPOOL_TIMER_PERIODS = {"weekly": 7 * 86400, "monthly": 28 * 86400}
+
+
+def systemd_seconds(span):
+    """The seconds that the systemd time span SPAN stands for, such as 900 for "15min" or "14min 60s", inf for "infinity", or None where it does not parse."""
+    rest = span.strip()
+    if rest == "infinity":
+        return float("inf")
+    total = None
+    while rest:
+        match = re.match(r"(\d+(?:\.\d+)?)\s*([^\d\s.]*)\s*", rest)
+        if match is None or match.group(2) not in SYSTEMD_TIME_UNITS:
+            return None
+        total = (total or 0) + float(match.group(1)) * SYSTEMD_TIME_UNITS[match.group(2)]
+        rest = rest[match.end():]
+    return total
+
+
+def check_zpool_maintenance_units(out_errors):
+    """Each timer catches up a missed run after boot and starts the service of its name, which runs the script only on AC power, after the pools are imported, and ends a run that hangs before the timer fires again.
+
+    Before, zfs-trim-weekly@.timer and zfs-scrub-monthly@.timer of zfs-utils
+    did this for ditana-root, and the long-descriptions still promise it:
+    Persistent=true starts a run missed while the computer was off after the
+    next boot, up to an hour later, since RandomizedDelaySec=1h delays such
+    a run as well (systemd.timer(5)), and ConditionACPower=true skips a run
+    that falls due on battery power, as zfs-trim@.service and
+    zfs-scrub@.service do for each pool. The service orders itself after
+    zfs.target and requires it, as those units do, so that the run caught up
+    at boot finds the pools imported. WantedBy=timers.target is what lets
+    the chroot-script enable a timer.
+
+    A service of Type=oneshot has no start timeout unless it sets one
+    (systemd.service(5)). A run that hangs in a zpool query would stay
+    activating until the next boot, every later trigger of the timer would
+    merge into it, and no pool would get its trim or scrub any more, with
+    nothing in «systemctl --failed». TimeoutStartSec= ends such a run as
+    failed before the timer fires again, which it may do a week or a month
+    after the run started, less the random delay; 0 and infinity both mean
+    no timeout at all.
+    """
+    for op, _, calendar in ZPOOL_OPERATIONS:
+        timer_path, service_path = (f"/etc/systemd/system/ditana-zfs-{op}.{kind}" for kind in ("timer", "service"))
+        if not os.path.isfile(repo_path(timer_path)) or not os.path.isfile(repo_path(service_path)):
+            out_errors.append(f"❌ folders/ holds no {timer_path} or no {service_path}.")
+            continue
+        entries = {timer_path: unit_file_entries(repo_path(timer_path)),
+                   service_path: unit_file_entries(repo_path(service_path))}
+        service_name = os.path.basename(service_path)
+        # The values a key must have, and the units a key that lists units must name among others.
+        values = [
+            (timer_path, "Timer", "OnCalendar", [calendar]),
+            (timer_path, "Timer", "Persistent", ["true"]),
+            (service_path, "Unit", "ConditionACPower", ["true"]),
+            (service_path, "Service", "ExecStart", [f"{ZPOOL_MAINTENANCE} {op}"]),
+        ]
+        listed = [
+            (timer_path, "Install", "WantedBy", "timers.target"),
+            (service_path, "Unit", "Requires", "zfs.target"),
+            (service_path, "Unit", "After", "zfs.target"),
+        ]
+        for path, section, key, expected in values:
+            got = entries[path].get(section, {}).get(key)
+            if got != expected:
+                out_errors.append(f"❌ {path} has {key}={got!r} in [{section}]; expected {expected[0]}.")
+        for path, section, key, unit in listed:
+            got = entries[path].get(section, {}).get(key, [])
+            if unit not in [word for value in got for word in value.split()]:
+                out_errors.append(f"❌ {path} does not name {unit} in {key}= in [{section}], but {got!r}.")
+        target = entries[timer_path].get("Timer", {}).get("Unit", [service_name])
+        if target != [service_name]:
+            out_errors.append(f"❌ {timer_path} starts {target!r}; expected {service_name}, which runs the script.")
+        timeout = entries[service_path].get("Service", {}).get("TimeoutStartSec", [None])[-1]
+        seconds = None if timeout is None else systemd_seconds(timeout)
+        delay = systemd_seconds(entries[timer_path].get("Timer", {}).get("RandomizedDelaySec", ["0"])[-1]) or 0
+        if seconds is None or not 0 < seconds < ZPOOL_TIMER_PERIODS[calendar] - delay:
+            out_errors.append(f"❌ {service_path} has TimeoutStartSec={timeout!r} in [Service]; expected a time span "
+                              f"that ends a run hanging in a zpool query as failed before {timer_path} fires again, "
+                              f"at the earliest {ZPOOL_TIMER_PERIODS[calendar] - delay:.0f} s after it started.")
+
+
+def check_zpool_maintenance_settings(all_settings, out_errors):
+    """enable-zfs-trim and enable-zfs-scrub ship their timer, its service and the script and enable the timer; no setting enables a unit of zfs-utils for a single pool; the trim stays off by default in a virtual machine.
+
+    The script reaches ditana-root as it reaches every other pool. A
+    zfs-trim-weekly@ditana-root.timer enabled beside it, as the setting
+    enabled it before, would trim that pool twice a week. In a virtual
+    machine the trim is off by default, as the long-description says,
+    because many virtual disks do not support TRIM.
+    """
+    by_name = {s.get('name'): s for s in all_settings}
+    for op, name, _ in ZPOOL_OPERATIONS:
+        setting = by_name.get(name)
+        if setting is None:
+            out_errors.append(f"❌ No setting is named {name}, which enables the {op} of every imported ZFS pool.")
+            continue
+        wanted = [f"/etc/systemd/system/ditana-zfs-{op}.timer", f"/etc/systemd/system/ditana-zfs-{op}.service",
+                  ZPOOL_MAINTENANCE]
+        missing = [path for path in wanted if path not in setting.get('files', [])]
+        if missing:
+            out_errors.append(f"❌ Setting '{name}' does not ship {', '.join(missing)}.")
+        if f"systemctl enable ditana-zfs-{op}.timer" not in setting.get('chroot-script', []):
+            out_errors.append(f"❌ Setting '{name}' does not enable ditana-zfs-{op}.timer in its chroot-script.")
+    for s in all_settings:
+        for field in INTERP_LIST_FIELDS:
+            for line in s.get(field, []):
+                if ZPOOL_UNIT_OF_ONE_POOL_RE.search(line):
+                    out_errors.append(f"❌ Setting '{s.get('name')}' names a unit of zfs-utils for a single pool in "
+                                      f"its {field}: {line!r}. zpool-maintenance reaches every imported pool, so "
+                                      f"such a pool would be trimmed or scrubbed twice.")
+    default = by_name.get("enable-zfs-trim", {}).get('default-value')
+    conjuncts = [part.strip() for part in default[1:-1].split(" AND ")] if is_backtick_code(default) else []
+    if "NOT virtual-environment" not in conjuncts:
+        out_errors.append(f"❌ Setting 'enable-zfs-trim' has the default-value {default!r}, which does not keep the "
+                          f"trim off in a virtual machine: expected NOT virtual-environment among the terms joined "
+                          f"by AND.")
+
+
+def check_zpool_maintenance(out_errors):
+    with tempfile.TemporaryDirectory() as workdir:
+        check_zpool_maintenance_every_pool(workdir, out_errors)
+        check_zpool_maintenance_without_pools(workdir, out_errors)
+        check_zpool_maintenance_opt_out(workdir, out_errors)
+        check_zpool_maintenance_unusable_pools(workdir, out_errors)
+        check_zpool_trim_drives(workdir, out_errors)
+        check_zpool_trim_removal_expansion(workdir, out_errors)
+        check_zpool_scrub_scans(workdir, out_errors)
+        check_zpool_maintenance_unit_names(workdir, out_errors)
+        check_zpool_maintenance_failures(workdir, out_errors)
+        check_zpool_maintenance_arguments(workdir, out_errors)
+
+
+print("🔍 Checking the weekly TRIM and the monthly scrub of every imported ZFS pool...")
+zpool_errors = []
+check_zpool_maintenance_units(zpool_errors)
+check_zpool_maintenance_settings(settings, zpool_errors)
+check_zpool_maintenance(zpool_errors)
+for line in zpool_errors:
+    print(line)
+if zpool_errors:
+    errors = True
+
+# ---------------------------------------------------------------------------
 
 print("🔍 Checking for unreferenced files in 'folders/'...")
 all_files_in_folders = set()

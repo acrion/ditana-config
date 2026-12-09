@@ -1,0 +1,11 @@
+[Unit]
+Description=Monthly zpool scrub of every imported ZFS pool
+Documentation=man:zpool-scrub(8) file:/usr/lib/ditana/zpool-maintenance
+
+[Timer]
+OnCalendar=monthly
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target
