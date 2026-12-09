@@ -3789,6 +3789,17 @@ NAUTILUS_DEPENDENCIES = (
     ("xdg-desktop-portal-gnome", "nautilus", "install-niri"),
     ("nautilus", LOCALSEARCH, BLOCK_LOCALSEARCH),
 )
+# The same single listing of the file lists yields the user units of these
+# packages: install-desktop-environment stops the portal frontend and the user
+# units of the portal backends at every login, and it stops nautilus via the
+# transient unit under which dbus-broker runs it, provided nautilus does not
+# bring its own user unit. The checks for those lines follow the routing checks.
+USER_UNIT_DIR = 'usr/lib/systemd/user/'
+PORTAL_FRONTEND = 'xdg-desktop-portal'
+PORTAL_BACKENDS = ('xdg-desktop-portal-gtk', 'xdg-desktop-portal-gnome', 'xdg-desktop-portal-wlr',
+                   'xdg-desktop-portal-cosmic')
+NAUTILUS = 'nautilus'
+USER_UNIT_PACKAGES = (PORTAL_FRONTEND, *PORTAL_BACKENDS, NAUTILUS)
 ARCH_MIRRORLIST = '/etc/pacman.d/mirrorlist'
 DITANA_MIRRORLIST = '/etc/pacman.d/ditana-mirrorlist'
 REPO_SYNC_TIMEOUT = 600
@@ -4613,8 +4624,45 @@ def check_file_lists_stop_after_exception(workdir, out_errors):
             out_errors.append(f"❌ file_lists left {after!r} running after its reader raised an exception.")
 
 
-def repository_matches(dbpath, repos, patterns, workdir):
-    """What each of PATTERNS matches in REPOS, and the files that localsearch installs there.
+def user_unit(path):
+    """The name of the user unit that PATH, a path of a file list without its leading slash, installs, or None.
+
+    A user unit is a file directly in usr/lib/systemd/user/. A drop-in in a
+    .d directory or a link in a .wants directory below it belongs to a unit
+    but is none itself, and pacman lists each directory as well, with a
+    trailing slash.
+    """
+    name = path[len(USER_UNIT_DIR):] if path.startswith(USER_UNIT_DIR) else ""
+    return name if name and "/" not in name else None
+
+
+def check_user_unit(out_errors):
+    """user_unit() takes the files directly in usr/lib/systemd/user/, and nothing else.
+
+    The checks of the lines that stop the portals at login take the user
+    units of a package from its file list. A drop-in or a .wants link
+    counted as a unit would demand a line that stops something that is no
+    unit, and the directory itself, which pacman lists with a trailing
+    slash, a unit without a name. A file of usr/lib/systemd/user-generators/
+    or of the system units is no user unit either.
+    """
+    expected = {
+        "usr/lib/systemd/user/xdg-desktop-portal-gtk.service": "xdg-desktop-portal-gtk.service",
+        "usr/lib/systemd/user/gnome-keyring-daemon.socket": "gnome-keyring-daemon.socket",
+        "usr/lib/systemd/user/": None,
+        "usr/lib/systemd/user/probe.service.d/": None,
+        "usr/lib/systemd/user/probe.service.d/override.conf": None,
+        "usr/lib/systemd/user/graphical-session.target.wants/probe.service": None,
+        "usr/lib/systemd/user-generators/probe": None,
+        "usr/lib/systemd/system/probe.service": None,
+    }
+    for path, unit in expected.items():
+        if user_unit(path) != unit:
+            out_errors.append(f"❌ user_unit() takes {user_unit(path)!r} from {path}; expected {unit!r}.")
+
+
+def repository_matches(dbpath, repos, patterns, unit_packages, workdir):
+    """What each of PATTERNS matches in REPOS, the files that localsearch installs there, and the user units of each of UNIT_PACKAGES.
 
     check_no_extract passes the repositories that a Ditana system installs
     from: core, extra and multilib, and the Ditana repository where its
@@ -4622,15 +4670,22 @@ def repository_matches(dbpath, repos, patterns, workdir):
     package. pacman -Fx would
     go through all of them again for each pattern, and it compares with a
     regular expression that ignores case. Only a path that begins with the
-    literal part of a pattern, or a file of localsearch, goes on to fnmatch.
+    literal part of a pattern or with usr/lib/systemd/user/, or a file of
+    localsearch, is decoded and goes on to fnmatch. A path that lacks the
+    literal part of a pattern cannot match it, so letting the user units
+    through changes no hit.
 
-    Returns ({pattern: {package: first path it matches}}, [files of localsearch], None),
-    or (None, None, reason) where file_lists has no usable copy.
+    Returns ({pattern: {package: first path it matches}}, [files of localsearch],
+    {package: {user units}}, None), or (None, None, None, reason) where
+    file_lists has no usable copy. A user unit is what user_unit() takes
+    from a path, collected over all of REPOS; a package of UNIT_PACKAGES
+    that installs none, or is not in REPOS, maps to an empty set.
     """
-    prefixes = tuple({os.fsencode(literal_prefix(p)) for p in patterns})
+    prefixes = tuple({os.fsencode(literal_prefix(p)) for p in patterns} | {os.fsencode(USER_UNIT_DIR)})
     package_field = b"\0" + os.fsencode(LOCALSEARCH) + b"\0"
     hits = {pattern: {} for pattern in patterns}
     localsearch_files = []
+    units = {package: set() for package in unit_packages}
 
     def entry(line):
         of_localsearch = package_field in line
@@ -4639,14 +4694,17 @@ def repository_matches(dbpath, repos, patterns, workdir):
         _, package, _, path = os.fsdecode(line.rstrip(b"\n")).split("\0")
         if of_localsearch and not path.endswith("/"):
             localsearch_files.append(path)
+        unit = user_unit(path)
+        if unit is not None and package in units:
+            units[package].add(unit)
         for pattern, packages in hits.items():
             if package not in packages and pacman_fnmatch(pacman_glob(pattern), path):
                 packages[package] = path
 
     problem = file_lists(dbpath, repos, workdir, entry)
     if problem is not None:
-        return None, None, problem
-    return hits, localsearch_files, None
+        return None, None, None, problem
+    return hits, localsearch_files, units, None
 
 
 def check_localsearch_entry_points(patterns, files, out_errors):
@@ -4795,18 +4853,26 @@ def check_no_extract_patterns_one_package(calls, hits, out_errors):
 
 
 def check_no_extract(all_settings, out_errors):
+    """Runs the checks of the NoExtract patterns and of the private copy of the file lists they are compared with.
+
+    Returns the user units that the file lists in the repositories hold for
+    each package of USER_UNIT_PACKAGES, as repository_matches() finds them,
+    for the checks of the lines that stop the portals at login; None where
+    the file lists are skipped or fail.
+    """
     calls = no_extract_calls(all_settings, out_errors)
     check_no_extract_shipped(all_settings, calls, out_errors)
     check_package_databases_path(out_errors)
     with tempfile.TemporaryDirectory() as workdir:
         check_no_extract_helper(calls, workdir, out_errors)
         check_package_dependencies(workdir, out_errors)
+        check_user_unit(out_errors)
         missing = [tool for tool in ("pacman", "fakeroot") if shutil.which(tool) is None]
         if missing:
             skip("pacman-fakeroot", f"No {' and no '.join(missing)} here: skipping the checks of the private copy of "
-                 f"the file lists, and of the NoExtract patterns and the dependencies they rest on against the "
-                 f"repositories.", out_errors)
-            return
+                 f"the file lists, and of the NoExtract patterns, the dependencies they rest on and the user units of "
+                 f"the portals and of nautilus against the repositories.", out_errors)
+            return None
         check_file_lists_keep_copy(workdir, out_errors)
         check_file_lists_unreadable(workdir, out_errors)
         check_file_lists_stop_after_timeout(workdir, out_errors)
@@ -4820,14 +4886,15 @@ def check_no_extract(all_settings, out_errors):
                  f"repositories only.", out_errors)
         patterns = list(dict.fromkeys(p for _, _, ps in calls for p in ps))
         try:
-            hits, files, problem = repository_matches(package_databases_path(), repos, patterns, workdir)
+            hits, files, units, problem = repository_matches(package_databases_path(), repos, patterns,
+                                                             USER_UNIT_PACKAGES, workdir)
         except RuntimeError as e:
             out_errors.append(f"❌ {e}")
-            return
+            return None
         if problem is not None:
-            skip("file-lists", f"{problem}: skipping the checks of the NoExtract patterns and the dependencies they "
-                 f"rest on against the repositories.", out_errors)
-            return
+            skip("file-lists", f"{problem}: skipping the checks of the NoExtract patterns, the dependencies they rest "
+                 f"on and the user units of the portals and of nautilus against the repositories.", out_errors)
+            return None
         own = [p for name, _, ps in calls if name == BLOCK_LOCALSEARCH for p in ps]
         check_localsearch_entry_points(own, files, out_errors)
         check_localsearch_spares_other_files(own, files, out_errors)
@@ -4839,11 +4906,12 @@ def check_no_extract(all_settings, out_errors):
             out_errors.append(f"❌ The private copy of the file lists yields no dependencies: {e}")
         else:
             check_nautilus_dependencies(depends, out_errors)
+    return units
 
 
 print("🔍 Checking the NoExtract patterns that settings enter...")
 no_extract_errors = []
-check_no_extract(settings, no_extract_errors)
+user_units = check_no_extract(settings, no_extract_errors)
 for line in no_extract_errors:
     print(line)
 if no_extract_errors:
@@ -5300,6 +5368,265 @@ check_portals(portal_errors)
 for line in portal_errors:
     print(line)
 if portal_errors:
+    errors = True
+
+# ---------------------------------------------------------------------------
+# The portals that every login stops.
+#
+# xdg-desktop-portal reads XDG_CURRENT_DESKTOP solely at startup. With lingering
+# enabled, the user manager persists beyond logout, and the portal remains
+# active as well, because XFCE never activates graphical-session.target, of
+# which xdg-desktop-portal.service is PartOf. Consequently,
+# install-desktop-environment stops the frontend, the user units of the portal
+# backends, and a nautilus initiated by dbus-broker, before every session
+# starts, each via an individual systemctl command.
+# ---------------------------------------------------------------------------
+
+# The unit for the portal frontend, which install-desktop-environment stops
+# under this name.
+PORTAL_FRONTEND_UNIT = 'xdg-desktop-portal.service'
+
+# The transient units beneath which dbus-broker runs a nautilus launched via
+# D-Bus, named using the unique name of its launcher, the D-Bus service, and a
+# counter, as in dbus-:1.2-org.gnome.Nautilus@0.service.
+NAUTILUS_TRANSIENT_UNITS = 'dbus-*-org.gnome.Nautilus@*.service'
+
+# The transient units under which dbus-broker runs a nautilus started through
+# org.freedesktop.FileManager1: dbus-broker names the unit after the D-Bus name
+# used for launching, rather than after the program, as seen in
+# dbus-:1.2-org.freedesktop.FileManager1@0.service. The pattern also matches a
+# different file manager that dbus-broker starts in this way.
+FILE_MANAGER_TRANSIENT_UNITS = 'dbus-*-org.freedesktop.FileManager1@*.service'
+
+
+def shell_commands(line):
+    """The commands of LINE, split as bash splits them at each ;, &&, || and | that is neither quoted nor escaped, each with whether it always runs.
+
+    A quoted string and an escaped character are matched as a whole, so
+    that an operator inside them ends no command. An unbalanced quote
+    leaves a command that shlex.split() refuses.
+
+    The first command of a line always runs, and so does one after ;. One
+    after && or || runs only depending on how the command before it ends,
+    and one after | runs whenever the command before it runs: bash binds |
+    before && and ||, and those before ;. In a && b | c; d, b and c run
+    only if a succeeds, and d runs in any case.
+    """
+    commands, start, always = [], 0, True
+    for match in re.finditer(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|(&&|\|\||[;|])""", line):
+        if match.group(1):
+            commands.append((line[start:match.start()], always))
+            start = match.end()
+            if match.group(1) != "|":
+                always = match.group(1) == ";"
+    return [*commands, (line[start:], always)]
+
+
+def stop_calls(lines):
+    """The units or patterns named by each systemctl --user stop in LINES that always runs, one list per such command.
+
+    Each line is split into its commands by shell_commands(), so that a
+    || true after a stop, or a second command after ;, && or |, adds no
+    words to the units of the stop before it. A command counts when it
+    always runs, its first word is systemctl, --user is among its options
+    and stop is its verb. Its words are split as bash splits them, and a
+    redirection such as 2>/dev/null and the options are left out. Without
+    --user, systemctl asks the manager of the system, which runs no
+    portal. A command that stops several units shows them all. A stop
+    after && or || runs only depending on how the command before it ends,
+    and does not count. An if around a line is control flow as well, which
+    this does not follow.
+    """
+    calls = []
+    for line in lines:
+        for command, always in shell_commands(line):
+            if not always:
+                continue
+            try:
+                words = [word for word in shlex.split(command) if not re.match(r"\d*>|&>", word)]
+            except ValueError:
+                continue
+            rest = [word for word in words[1:] if not word.startswith("-")]
+            if words[:1] == ["systemctl"] and "--user" in words and rest[:1] == ["stop"]:
+                calls.append(rest[1:])
+    return calls
+
+
+def check_stop_calls(out_errors):
+    """stop_calls() finds the units or patterns of each systemctl --user stop that always runs, without its redirection and options, and nothing in any other command.
+
+    check_portal_stops rests on it. A stop without --user reaches the
+    manager of the system, which runs no portal, and must not count, nor
+    must another verb or a line that merely mentions systemctl. A
+    redirection is no unit, and a command that stops two units has to show
+    both, so that the check sees that they share a call.
+
+    A line holds more than one command where ;, &&, || or | separate
+    them. Read as one command, the line
+    systemctl --user stop xdg-desktop-portal.service 2>/dev/null || true
+    showed || and true among the units, and the check reported the portal
+    as stopped only in a call shared with them, although that stop names
+    it alone. Each stop in a line is a call of its own, and an operator
+    that is quoted or escaped separates nothing: there the line is one
+    command, as bash reads it.
+
+    A stop after && or || runs only depending on how the command before it
+    ends. In the line
+    systemctl --user stop xdg-desktop-portal-wlr.service && systemctl --user stop org.freedesktop.impl.portal.desktop.cosmic.service
+    the first stop fails on a system without Wayfire, which has no
+    xdg-desktop-portal-wlr, and cosmic is never stopped. Counted as a
+    stop, the second would let the check pass. Such a stop must not count,
+    and neither must one that a | joins to a command after && or ||,
+    because bash binds | before && and ||. A ; ends the dependence, and a
+    stop after it counts again. Each probe line is checked on its own, so
+    that a failure names the line.
+    """
+    expected = {
+        "systemctl --user stop probe-a.service 2>/dev/null": [["probe-a.service"]],
+        "systemctl --user --no-block stop 'dbus-*-org.probe.B@*.service' &>/dev/null":
+            [["dbus-*-org.probe.B@*.service"]],
+        "systemctl --user stop probe-c.service probe-d.service": [["probe-c.service", "probe-d.service"]],
+        "systemctl stop probe-e.service": [],
+        "systemctl --user restart probe-f.service": [],
+        "echo systemctl --user stop probe-g.service": [],
+        "systemctl --user stop probe-h.service 2>/dev/null || true": [["probe-h.service"]],
+        "true; systemctl --user stop probe-i.service && systemctl --user stop probe-j.service | cat":
+            [["probe-i.service"]],
+        "systemctl --user stop 'probe-k;.service' \"probe-l||.service\" probe-m\\|.service":
+            [["probe-k;.service", "probe-l||.service", "probe-m|.service"]],
+        "false || systemctl --user stop probe-n.service": [],
+        "true | systemctl --user stop probe-o.service | cat": [["probe-o.service"]],
+        "true && true | systemctl --user stop probe-p.service": [],
+        "false && true; systemctl --user stop probe-q.service": [["probe-q.service"]],
+    }
+    for line, calls in expected.items():
+        got = stop_calls([line])
+        if got != calls:
+            out_errors.append(f"❌ stop_calls() finds {got!r} in the probe line {line!r}; expected {calls!r}.")
+
+
+def check_portal_stops(all_settings, units, out_errors):
+    """The login-commands of install-desktop-environment stop xdg-desktop-portal.service, every user unit of the portal backends and the transient units of nautilus under both of its D-Bus names, each with a systemctl --user stop of its own that names it alone and always runs.
+
+    xdg-desktop-portal reads XDG_CURRENT_DESKTOP only when it starts, and
+    routes by it until it ends. With lingering, which configure-lingering
+    enables by default, the user manager outlives a logout, and the portal
+    with it: xdg-desktop-portal.service is only
+    PartOf=graphical-session.target, and XFCE never activates that target.
+    A portal started under XFCE went on routing as under XFCE in a later
+    niri session, ScreenCast to wlr instead of gnome, until the next
+    reboot. A nautilus started through D-Bus runs as a transient unit of
+    dbus-broker, bound to no session, and kept the old environment and
+    org.freedesktop.FileManager1. install-desktop-environment is enabled
+    with every desktop, and its login-commands run before every session
+    starts, so the next call starts each of them again with the environment
+    of the new session.
+
+    dbus-broker names a transient unit after the D-Bus name that started
+    it, not after the program: a nautilus started through
+    org.gnome.Nautilus runs as dbus-:1.2-org.gnome.Nautilus@0.service, one
+    started through org.freedesktop.FileManager1 as
+    dbus-:1.2-org.freedesktop.FileManager1@0.service, and the pattern of
+    the one misses the other. install-niri keeps the D-Bus service of
+    nautilus for org.freedesktop.FileManager1 off the system, but the
+    README tells how to bring it back, and a nautilus installed without
+    install-niri has it. The second pattern also matches another file
+    manager that dbus-broker starts through org.freedesktop.FileManager1
+    as a transient unit, nemo for instance, and stops it as well: it keeps
+    the environment of the session that started it just the same.
+
+    systemctl puts the units of one call into a single transaction, and a
+    unit whose package is not installed fails all of it: systemd 262
+    reports "Unit ... not loaded", exits with 5 and stops none of the
+    others, not even those that run. The desktops are a checklist, and the
+    backends come with different ones of them: a system without Wayfire
+    has no xdg-desktop-portal-wlr, and a call that also named its unit
+    stopped nothing. A pattern matches only units that are loaded and
+    cannot fail that way, but it gets a line of its own all the same. The
+    calls come from stop_calls(), which splits a line into its commands,
+    so a stop followed by || true still names its unit alone. A stop after
+    && or || runs only depending on how the command before it ends, and
+    counts as missing.
+
+    UNITS maps each package of USER_UNIT_PACKAGES to its user units in the
+    repositories, as check_no_extract() returns them, or is None where the
+    file lists are skipped; the frontend and the two patterns of nautilus
+    are checked either way.
+    """
+    setting = next((s for s in all_settings if s.get('name') == 'install-desktop-environment'), {})
+    calls = stop_calls(setting.get('login-commands', []))
+    wanted = [PORTAL_FRONTEND_UNIT, NAUTILUS_TRANSIENT_UNITS, FILE_MANAGER_TRANSIENT_UNITS]
+    if units is not None:
+        wanted += sorted(set().union(*(units[package] for package in PORTAL_BACKENDS)))
+    for unit in wanted:
+        if [unit] in calls:
+            continue
+        shared = sorted({other for call in calls if unit in call for other in call if other != unit})
+        if shared:
+            out_errors.append(f"❌ 'install-desktop-environment' stops {unit} only in a systemctl call with "
+                              f"{', '.join(shared)}: a unit whose package is not installed fails the whole call, "
+                              f"and none of them is stopped. Each needs a login-commands line of its own.")
+        else:
+            out_errors.append(f"❌ No login-commands line of 'install-desktop-environment' stops {unit} with "
+                              f"'systemctl --user stop {unit}' that always runs, not after && or ||: started in "
+                              f"one session, it keeps that session's environment in the next.")
+
+
+def check_portal_units_in_repositories(units, out_errors):
+    """In the repositories, xdg-desktop-portal still installs xdg-desktop-portal.service, and each portal backend installs a user unit.
+
+    install-desktop-environment stops the frontend by that name, which
+    check_portal_stops finds in its line whether the unit still exists or
+    not: after a rename upstream, the line would stop nothing. A backend
+    without a user unit would run as a transient unit of dbus-broker once
+    started through D-Bus, which no line stops, and check_portal_stops
+    would have no unit of it to ask for. The names of the backends' units
+    come from their file lists because they need not follow the package:
+    xdg-desktop-portal-cosmic installs
+    org.freedesktop.impl.portal.desktop.cosmic.service. UNITS is what
+    check_no_extract() returns.
+    """
+    if PORTAL_FRONTEND_UNIT not in units[PORTAL_FRONTEND]:
+        out_errors.append(f"❌ {PORTAL_FRONTEND} no longer installs {USER_UNIT_DIR}{PORTAL_FRONTEND_UNIT} in the "
+                          f"repositories, or is gone from them: the login-commands line of "
+                          f"'install-desktop-environment' that stops it stops nothing.")
+    for package in PORTAL_BACKENDS:
+        if not units[package]:
+            out_errors.append(f"❌ {package} installs no user unit in the repositories, or is gone from them: "
+                              f"started through D-Bus, it would run as a transient unit of dbus-broker, which no "
+                              f"login-commands line of 'install-desktop-environment' stops.")
+
+
+def check_nautilus_without_user_unit(units, out_errors):
+    """nautilus installs no user unit in the repositories.
+
+    install-desktop-environment stops a nautilus started through D-Bus by
+    its transient units, such as dbus-:1.2-org.gnome.Nautilus@0.service or
+    dbus-:1.2-org.freedesktop.FileManager1@0.service, which dbus-broker
+    creates because neither of its D-Bus services, org.gnome.Nautilus and
+    org.freedesktop.FileManager1, names a user unit with SystemdService=.
+    Should nautilus bring a user unit, its D-Bus services would most likely
+    name it, as those of the portal backends name theirs, and a nautilus
+    started through D-Bus would run under that unit, which neither pattern
+    matches. UNITS is what check_no_extract() returns.
+    """
+    if units[NAUTILUS]:
+        out_errors.append(f"❌ {NAUTILUS} installs the user units {', '.join(sorted(units[NAUTILUS]))} in the "
+                          f"repositories: started through D-Bus, it may run under one of them rather than as a "
+                          f"transient unit {NAUTILUS_TRANSIENT_UNITS} or {FILE_MANAGER_TRANSIENT_UNITS}, which is "
+                          f"what 'install-desktop-environment' stops at login.")
+
+
+print("🔍 Checking that every login stops the portals and a nautilus started through D-Bus...")
+portal_stop_errors = []
+check_stop_calls(portal_stop_errors)
+check_portal_stops(settings, user_units, portal_stop_errors)
+if user_units is not None:
+    check_portal_units_in_repositories(user_units, portal_stop_errors)
+    check_nautilus_without_user_unit(user_units, portal_stop_errors)
+for line in portal_stop_errors:
+    print(line)
+if portal_stop_errors:
     errors = True
 
 # ---------------------------------------------------------------------------

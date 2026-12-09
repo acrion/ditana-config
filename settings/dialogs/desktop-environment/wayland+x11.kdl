@@ -84,6 +84,25 @@
                   #"printf "%s" "$USER_NAME" > /var/cache/tuigreet/lastuser"# \
                   "sudo chmod 640 /var/cache/tuigreet/lastuser" \
                   "sudo chown greeter:greeter /var/cache/tuigreet/lastuser"
+    \ // xdg-desktop-portal reads XDG_CURRENT_DESKTOP solely upon initialization, and with lingering
+    \ // enabled, it persists beyond logout: xdg-desktop-portal.service is only
+    \ // PartOf=graphical-session.target, a target XFCE never activates. Started under XFCE, it would
+    \ // continue routing ScreenCast to wlr rather than gnome in a later niri session. A nautilus
+    \ // launched by dbus-broker as a transient unit keeps the old environment and
+    \ // org.freedesktop.FileManager1 in the same fashion. dbus-broker names that unit after the D-Bus
+    \ // name used for launch, so a nautilus launched via org.freedesktop.FileManager1 requires its own
+    \ // dedicated line, which also stops a different file manager that dbus-broker launches through
+    \ // that same name. Terminated before each session begins, each one reappears with the updated
+    \ // environment during its next call. Each unit occupies a distinct line: systemctl stops the units
+    \ // from one call within a single transaction, and a unit whose package is absent, such as
+    \ // xdg-desktop-portal-wlr without Wayfire, makes the entire transaction fail.
+    login-commands "systemctl --user stop xdg-desktop-portal.service 2>/dev/null" \
+                   "systemctl --user stop xdg-desktop-portal-gtk.service 2>/dev/null" \
+                   "systemctl --user stop xdg-desktop-portal-gnome.service 2>/dev/null" \
+                   "systemctl --user stop xdg-desktop-portal-wlr.service 2>/dev/null" \
+                   "systemctl --user stop org.freedesktop.impl.portal.desktop.cosmic.service 2>/dev/null" \
+                   "systemctl --user stop 'dbus-*-org.gnome.Nautilus@*.service' 2>/dev/null" \
+                   "systemctl --user stop 'dbus-*-org.freedesktop.FileManager1@*.service' 2>/dev/null"
     autostart {
         - "" "/usr/lib/ditana/first-login"
     }

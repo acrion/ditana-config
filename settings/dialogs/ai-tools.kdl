@@ -65,7 +65,7 @@ Ditana Assistant respects your privacy by running locally and asks for confirmat
                         "mkdir -p /etc/skel/.logseq/plugins/logseq-plugin-gpt3-openai" \
                         "install -Dm644 LICENSE /etc/skel/.logseq/plugins/logseq-plugin-gpt3-openai/LICENSE" \
                         "install -Dm644 package.json /etc/skel/.logseq/plugins/logseq-plugin-gpt3-openai/package.json" \
-                        "cp -r dist /etc/skel/.logseq/plugins/logseq-plugin-gpt3-openai/dist" \
+                        "cp -R dist /etc/skel/.logseq/plugins/logseq-plugin-gpt3-openai/dist" \
                         "rm -rf /tmp/logseq-plugin-gpt3-openai"
     files "/etc/skel/.logseq/settings/logseq-plugin-gpt3-openai.json" \
           "/etc/skel/.logseq/config/plugins.edn"
