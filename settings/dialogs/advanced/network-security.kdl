@@ -88,7 +88,10 @@ Bubblejail is built on bubblewrap, which uses unprivileged user namespaces for p
   spdx-identifiers="GPL-3.0-or-later" \
   default-value=#false {
     arch-packages "bubblejail"
-    userns-allow "/usr/bin/bwrap"
+    userns-allow "/usr/bin/bwrap" \
+                 \ // Why systemd-executor is allowed wherever bwrap is: see the flatpak
+                 \ // setting in base-packages.kdl.
+                 "/usr/lib/systemd/systemd-executor"
   }
 - name="install-protonvpn" \
   dialog-name="Network and Security Tools" \

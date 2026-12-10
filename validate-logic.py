@@ -398,6 +398,47 @@ if duplicates:
     print(f"❌ Duplicate setting names: {sorted(duplicates)}")
     errors = True
 
+USERNS_BWRAP = '/usr/bin/bwrap'
+USERNS_EXECUTOR = '/usr/lib/systemd/systemd-executor'
+
+
+def check_userns_executor_with_bwrap(all_settings, out_errors):
+    """Every setting that allows systemd-executor a user namespace allows bwrap one too, and the other way round.
+
+    Through the executor any program can run in a user namespace, and code
+    loaded into it with LD_PRELOAD can create one holding every capability.
+    Wherever bwrap is allowed, both are open already, so the executor is
+    allowed by the settings that allow bwrap, and not beside "base", as the
+    comment at flatpak in base-packages.kdl explains. Allowed by a setting
+    that does not allow bwrap, it would open user namespaces on a system
+    where that setting is selected and none that allows bwrap is. Left out
+    of a new setting that allows bwrap, it would be missing wherever that
+    setting is the only one selected that allows bwrap, and the services of
+    the user manager would lose the parts of their sandbox that need a user
+    namespace.
+    """
+    for s in all_settings:
+        name = s.get('name', 'unknown')
+        allowed = s.get('userns-allow', [])
+        if USERNS_EXECUTOR in allowed and USERNS_BWRAP not in allowed:
+            out_errors.append(f"❌ Setting '{name}' allows {USERNS_EXECUTOR} a user namespace but not "
+                              f"{USERNS_BWRAP}: through the executor any program can run in a user namespace, "
+                              f"which is open already only where bwrap is allowed.")
+        elif USERNS_BWRAP in allowed and USERNS_EXECUTOR not in allowed:
+            out_errors.append(f"❌ Setting '{name}' allows {USERNS_BWRAP} a user namespace but not "
+                              f"{USERNS_EXECUTOR}: wherever no other selected setting allows the executor, the "
+                              f"services of the user manager lose the parts of their sandbox that need a user "
+                              f"namespace.")
+
+
+print("🔍 Checking that bwrap and systemd-executor are allowed a user namespace by the same settings...")
+userns_pair_errors = []
+check_userns_executor_with_bwrap(settings, userns_pair_errors)
+for line in userns_pair_errors:
+    print(line)
+if userns_pair_errors:
+    errors = True
+
 SYSCTL_KEY_RE = re.compile(r'[a-z][a-z0-9_]*(\.[a-z0-9_*-]+)+')
 
 scripts_to_check =[]

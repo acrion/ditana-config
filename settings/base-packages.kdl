@@ -119,7 +119,39 @@
     \ // buys it one: Ditana keeps unprivileged user namespaces shut for
     \ // everything else, and each program that needs one asks here, beside the
     \ // package it belongs to.
-    userns-allow "/usr/bin/bwrap"
+    userns-allow "/usr/bin/bwrap" \
+                 \ // systemd starts every service through systemd-executor, which comes with
+                 \ // systemd and so with "base" in ditana-base. For a service of the user
+                 \ // manager, the executor builds the parts of its sandbox that need mounts or
+                 \ // namespaces of their own (PrivateTmp=, ProtectSystem=, ProtectHome=,
+                 \ // PrivateDevices=, PrivateNetwork= and many more) without privileges, and so
+                 \ // creates a user namespace first. Refused one, it logs
+                 \ // "Failed to set up user namespacing for unprivileged user, ignoring". For
+                 \ // PrivateTmp= and the other mount options, that line is all;
+                 \ // PrivateNetwork=, PrivateIPC= and ProtectHostname= each add a line saying
+                 \ // that it carries on without that option. It then usually starts the service
+                 \ // without those options, under PrivateTmp= with the system's /tmp; with
+                 \ // PrivateUsers= set explicitly, the service does not start at all.
+                 \ //
+                 \ // What the permission costs: any program can run in a user namespace through
+                 \ // the executor (e.g. systemd-run --user -p PrivateUsers=self), and code
+                 \ // loaded into the executor with LD_PRELOAD can create one holding every
+                 \ // capability. Wherever bwrap is allowed, both are open already, and the
+                 \ // executor is a new way in, not a way to anything new. It is therefore
+                 \ // declared here and in install-bubblejail, the two settings that allow
+                 \ // bwrap, and not beside "base", so that it opens nothing bwrap has not
+                 \ // opened already: a system with neither setting has no unprivileged user
+                 \ // namespaces at all, and through the executor it would have some, with
+                 \ // LD_PRELOAD even ones holding every capability.
+                 \ //
+                 \ // If any path on the list is missing at boot, ditana-userns-guard does not
+                 \ // load at all, and unprivileged user namespaces stay closed to every
+                 \ // program, Flatpak's bwrap included. Should systemd ever move the executor,
+                 \ // this entry and the one in install-bubblejail have to move with it. Such a
+                 \ // change reaches only new installations, since /etc/ditana/userns-allow.conf
+                 \ // is written during installation; on an existing one, the new path has to
+                 \ // replace the old one in that file by hand.
+                 "/usr/lib/systemd/systemd-executor"
     files "/etc/systemd/system/ditana-flatpak-finalize.service" \
           "/etc/systemd/system/greetd.service.d/wait-for-flatpaks.conf" \
           "/usr/lib/ditana/flatpak-finalize" \
