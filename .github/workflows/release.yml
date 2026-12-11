@@ -14,9 +14,10 @@ jobs:
     env:
       # In CI, every skip of a check not named here constitutes an error,
       # and likewise, any name listed here whose check does not skip is also
-      # an error. The container lacks a systemd user manager and a German
-      # locale.
-      DITANA_EXPECTED_SKIPS: user-manager german-locale
+      # an error. The container lacks a systemd user manager, a German locale
+      # and raku, which neither core nor extra holds: Ditana installs
+      # rakudo-bin from its own repository.
+      DITANA_EXPECTED_SKIPS: user-manager german-locale raku
     steps:
       # git precedes the checkout, which would otherwise fetch the sources
       # without .git.
@@ -33,6 +34,14 @@ jobs:
       # extra.
       - name: Install the portal packages
         run: pacman -S --noconfirm xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk xdg-desktop-portal-cosmic xdg-desktop-portal-wlr gnome-keyring niri xfce4-session wayfire
+
+      # The check that the box of each extra-validation shows the whole
+      # expression draws the box with the genuine dialog in tmux, as the
+      # installer does. Absent either, it would skip, and in CI a skip
+      # constitutes an error, causing the run to fail rather than pass without
+      # the check.
+      - name: Install dialog and tmux
+        run: pacman -S --noconfirm dialog tmux
 
       - uses: actions/checkout@v4
 

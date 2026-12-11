@@ -19,7 +19,7 @@ All four desktop environments are preselected by default (the Server profile exc
 - name="choose-keymap-layout" type="procedure"
 - name="choose-keymap-variant" type="procedure"
 
-- name="keyboard-delay" type="ask-for-setting" validation="integer" extra-validation="$_ ∈ 50..2000" instruction="""
+- name="keyboard-delay" type="ask-for-setting" validation="integer" extra-validation="50 <= $_ <= 2000" instruction="""
 Please enter the key repeat delay in milliseconds.
 
 Please enter a value between 50 and 2000. A smaller value will result in a faster repeat start, while a larger value will delay the repeat start.
@@ -32,7 +32,7 @@ Please enter a value between 50 and 2000. A smaller value will result in a faste
 - name="user-name" \
     type="ask-for-setting" \
     validation="name" \
-    extra-validation="!$_.starts-with('systemd-') && $_ ∉ <alpm avahi bin colord cups daemon dbus ftp fwupd games gdm geoclue git http koboldcpp lightdm mail named news nobody nvidia-persistenced passim polkitd root rtkit sync sys transmission tss uuidd>" \
+    extra-validation="!$_.starts-with('systemd-') && $_ !(elem) <alpm avahi bin colord cups daemon dbus ftp fwupd games gdm geoclue git http koboldcpp lightdm mail named news nobody nvidia-persistenced passim polkitd root rtkit sync sys transmission tss uuidd>" \
     instruction="""
 User name for new system
 
@@ -57,13 +57,26 @@ This is recommended, especially for laptops. Please note that if you lose your e
 - name="rate-mirrors" type="procedure" available="`real-install`"
 - name="check-nvidia" type="procedure" available="`nvidia-pci-id`"
 
-- name="host-name" type="ask-for-setting" validation="name" available="`profile-developer`" instruction="""
+  // The rule for computer names is an extra-validation without validation:
+  // name is the rule for user names, and an installer already published passes
+  // over a validation value it does not know. Where a name breaks the rule, the
+  // box shows the line "Your input does not pass the validation:" and the
+  // expression, and nothing else, so the text states the rule in words. The
+  // expression fills the box, 70 by 11 characters, to its last line. The step
+  // under «Advanced Settings» carries the same rule (see validate-logic.py).
+- name="host-name" \
+    type="ask-for-setting" \
+    extra-validation="$_.chars <= 63 and $_ ~~ /^ <[a..z 0..9 -]>+ $/ and not $_.starts-with('-') and not $_.ends-with('-') and not $_ ~~ /^ <[0..9]>+ $/ and not $_ ~~ /^ 0x <[0..9 a..f]>+ $/" \
+    available="`profile-developer`" \
+    instruction="""
 Computer name for new system
 
 Enter a lowercase name for your computer. While DNS servers don't distinguish case, using lowercase simplifies system management and prevents potential conflicts.
+
+Use 1 to 63 characters, each a lowercase letter from a to z, a digit or a hyphen. The name must not begin or end with a hyphen. It may begin with a digit, but must not consist of digits only, nor of 0x followed by hexadecimal digits, since ping and other programs would read such a name as an address.
 """
 
-- name="sudo-timeout" type="ask-for-setting" validation="integer" extra-validation="$_ ∈ 0..480" available="`profile-developer`" instruction="""
+- name="sudo-timeout" type="ask-for-setting" validation="integer" extra-validation="0 <= $_ <= 480" available="`profile-developer`" instruction="""
 Sudo password timeout in minutes.
 
 This sets how long sudo remembers your password before asking again. The default (5 minutes) is a common balance between security and convenience.
@@ -98,14 +111,19 @@ The dark base theme of Ditana remains the same for all options — only the colo
         - name="AI Tools and Libraries" type="checklist" instruction="If Ditana Assistant, Ollama and Logseq are enabled by default, your hardware can run a local AI (CPU with AVX2 and at least 12 GiB RAM). They then use the phi4-mini language model, which Ollama runs on your computer, ensuring your privacy and data security; the model is a download of about 2.5 GB. Uncheck whatever you do not want. Without Ollama, Ditana Assistant can be configured in the installed system to use an external LLM API (see documentation)." help-intro="" help-note=""
         - name="Advanced Settings" type="categories" {
               categories {
-- name="host-name" type="ask-for-setting" validation="name" instruction="""
+- name="host-name" \
+    type="ask-for-setting" \
+    extra-validation="$_.chars <= 63 and $_ ~~ /^ <[a..z 0..9 -]>+ $/ and not $_.starts-with('-') and not $_.ends-with('-') and not $_ ~~ /^ <[0..9]>+ $/ and not $_ ~~ /^ 0x <[0..9 a..f]>+ $/" \
+    instruction="""
 Computer name for new system
 
 Enter a lowercase name for your computer. While DNS servers don’t distinguish case, using lowercase simplifies system management and prevents potential conflicts.
+
+Use 1 to 63 characters, each a lowercase letter from a to z, a digit or a hyphen. The name must not begin or end with a hyphen. It may begin with a digit, but must not consist of digits only, nor of 0x followed by hexadecimal digits, since ping and other programs would read such a name as an address.
 """
                 - name="User Configuration" type="categories" instruction="Configure user identification:" {
                       categories {
-                        - name="user-id" type="ask-for-setting" validation="integer" extra-validation="$_ ∈ 1000..60000" instruction="""
+                        - name="user-id" type="ask-for-setting" validation="integer" extra-validation="1000 <= $_ <= 60000" instruction="""
 ID of user «$user-name».
 
 The user ID (UID) is a unique number assigned to each user on a Linux system. The default value (1000) is suitable for most cases and ensures compatibility with standard system settings.
@@ -117,7 +135,7 @@ You might want to change this if:
 
 If unsure, it’s recommended to keep the default value.
 """
-                        - name="user-group" type="ask-for-setting" validation="integer" extra-validation="$_ ∈ 1000..60000" instruction="""
+                        - name="user-group" type="ask-for-setting" validation="integer" extra-validation="1000 <= $_ <= 60000" instruction="""
 Group of user «$user-name».
 
 In Linux, every user belongs to at least one group. Groups help manage permissions for shared resources. The default value (1000) creates a private group for the user, which is suitable for most personal systems.
@@ -137,7 +155,7 @@ If unsure, it’s recommended to keep the default value.
                 - name="Storage & File System Options" type="checklist" instruction="Choose Storage & File System Options:" help-intro="" help-note=""
 - name="Sudo Configuration" type="categories" instruction="Configure sudo password handling:" {
                       categories {
-                        - name="sudo-timeout" type="ask-for-setting" validation="integer" extra-validation="$_ ∈ 0..480" instruction="""
+                        - name="sudo-timeout" type="ask-for-setting" validation="integer" extra-validation="0 <= $_ <= 480" instruction="""
 Sudo password timeout in minutes.
 
 This sets how long sudo remembers your password before asking again. The default (5 minutes) is a common balance between security and convenience.
@@ -245,7 +263,7 @@ For further information, please consult the following URLs:
         - name="review-summary-and-start-installation" type="procedure"
       }
     }
-- name="host-dpi" type="ask-for-setting" validation="integer" extra-validation="$_ ∈ 92..185" instruction="""
+- name="host-dpi" type="ask-for-setting" validation="integer" extra-validation="92 <= $_ <= 185" instruction="""
 Virtual Environment Detected: Please enter the DPI of your display.
 
 Ditana automatically scales your XFCE desktop based on your main display’s DPI, ensuring optimal visuals when changing resolutions or display connections. This setting allows Ditana to provide the same seamless experience in your virtual setup as it would on physical hardware.

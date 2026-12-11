@@ -632,6 +632,506 @@ if logic_errors:
     errors = True
 
 # ---------------------------------------------------------------------------
+# The expressions of extra-validation.
+#
+# Where an input breaks the rule of a step, the installer shows the expression
+# in a box, on the console of the live system.
+# ---------------------------------------------------------------------------
+
+
+def installation_steps(steps, path=""):
+    """Each of STEPS, at any depth of their categories, as (path, step), the path written as walk_installation_step() writes it."""
+    found = []
+    for step in steps:
+        full_path = f"{path}{step.get('name', '<unnamed>')}"
+        found.append((full_path, step))
+        found += installation_steps(step.get('categories', []), f"{full_path} → ")
+    return found
+
+
+def check_extra_validation_ascii(steps, out_errors):
+    """No extra-validation holds a character outside ASCII.
+
+    Where an input breaks the rule, the box shows the expression on the
+    console, and the Terminus fonts of the console, ter-112n to ter-132b,
+    lack ∈ and ∉: of "$_ ∈ 50..2000", the box shows <Keyboard Delay> and
+    50..2000 with a replacement character between them. Each of these fonts
+    holds every printable character of ASCII, and Raku writes its operators
+    in ASCII as well, ∈ as (elem) and ∉ as !(elem), and a range check reads
+    50 <= $_ <= 2000.
+    """
+    for path, step in installation_steps(steps):
+        outside = sorted({char for char in step.get('extra-validation', '') if not char.isascii()})
+        if outside:
+            listed = ", ".join(f"{char} (U+{ord(char):04X})" for char in outside)
+            out_errors.append(f"❌ Step '{path}' has an extra-validation with {listed}, outside ASCII: the box that "
+                              f"shows the expression where an input breaks it would show a replacement character "
+                              f"on the console in its place.")
+
+
+print("🔍 Checking that every extra-validation is written in ASCII...")
+extra_validation_errors = []
+check_extra_validation_ascii(config.get('installation-steps', []), extra_validation_errors)
+for line in extra_validation_errors:
+    print(line)
+if extra_validation_errors:
+    errors = True
+
+# The box in which ask-for-setting, in AskForSetting.rakumod of the installer,
+# shows the expression of an extra-validation that an input breaks: its title,
+# its height and width in characters, and the line above the expression.
+BOX_TITLE = "Invalid Input"
+BOX_HEIGHT = 11
+BOX_WIDTH = 70
+BOX_HEADER = "Your input does not pass the validation:"
+
+# The columns and rows of the tmux pane in which dialog draws the box.
+BOX_SCREEN = (80, 24)
+
+# How long dialog and tmux may take, in seconds, how long draw_box waits
+# between two readings of the pane, and how many readings in a row have to
+# agree before the screen counts as drawn.
+BOX_TIMEOUT = 10
+BOX_POLL = 0.05
+BOX_STEADY = 3
+
+
+def validation_box_text(name, rule):
+    """The text of the box that the step NAME shows where an input breaks its extra-validation RULE, as ask-for-setting builds it.
+
+    In place of $_ stands the name of the step in angle brackets, which
+    kebab-to-title of the installer turns into a title, such as <Host Name>
+    for host-name. Here the hyphens become blanks and the letters keep their
+    case, since dialog breaks a line at the same places whatever the case
+    of its letters.
+    """
+    return f"\n{BOX_HEADER}\n\n" + rule.replace("$_", f"<{name.replace('-', ' ')}>")
+
+
+def draw_box(dialog, tmux, text):
+    """The rows of the screen on which DIALOG shows TEXT in the box of ask-for-setting, in a pane of TMUX, as (rows, None), or (None, why) where the screen does not settle.
+
+    The installer runs dialog in a tmux session, and so does this function:
+    with the title and the size that ask-for-setting gives the box, in
+    C.UTF-8, the locale of the live system, and with an empty dialogrc, so
+    that no dialogrc of this machine applies. That of the installer sets
+    the colours and turns the shadow off, which moves the box by a column
+    and changes nothing within it. The box keeps its size on any screen
+    that holds it, such as the pane of BOX_SCREEN. The screen counts as
+    drawn once it shows anything and BOX_STEADY readings in a row agree.
+    The box waits for a key, so a dialog that has ended by then has shown
+    no box, and the pane outlives it, so that WHY shows what it said. tmux
+    runs a server of its own, whose socket lies in a directory that goes
+    with it.
+    """
+    with tempfile.TemporaryDirectory() as workdir:
+        conf = os.path.join(workdir, "tmux.conf")
+        with open(conf, "w") as f:
+            f.write("set -g remain-on-exit on\nset -g status off\n")
+        server = [tmux, "-S", os.path.join(workdir, "socket"), "-f", conf]
+        env = {name: value for name, value in os.environ.items() if name not in ("TMUX", "TMUX_PANE")}
+        env.update(DIALOGRC=os.devnull, LC_ALL="C.UTF-8")
+
+        def tmux_run(*args):
+            return subprocess.run(server + list(args), env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                  encoding="utf-8", errors="replace", timeout=BOX_TIMEOUT)
+
+        try:
+            start = tmux_run("new-session", "-d", "-x", str(BOX_SCREEN[0]), "-y", str(BOX_SCREEN[1]), dialog,
+                             "--title", BOX_TITLE, "--msgbox", text, str(BOX_HEIGHT), str(BOX_WIDTH))
+            if start.returncode != 0:
+                return None, f"tmux exits with {start.returncode}: {start.stderr.strip()!r}"
+            readings = []
+            deadline = time.monotonic() + BOX_TIMEOUT
+            while time.monotonic() < deadline:
+                reading = tmux_run("capture-pane", "-p")
+                if reading.returncode != 0:
+                    return None, f"tmux capture-pane exits with {reading.returncode}: {reading.stderr.strip()!r}"
+                readings = (readings + [reading.stdout.splitlines()])[-BOX_STEADY:]
+                if (len(readings) == BOX_STEADY and any(row.strip() for row in readings[-1])
+                        and all(rows == readings[-1] for rows in readings)):
+                    if tmux_run("display-message", "-p", "#{pane_dead}").stdout.strip() == "1":
+                        return None, f"dialog ends instead of waiting for a key:\n{screen_box(readings[-1])}"
+                    return readings[-1], None
+                time.sleep(BOX_POLL)
+            return None, f"the screen did not settle within {BOX_TIMEOUT} s: {readings[-1:]!r}"
+        except subprocess.TimeoutExpired:
+            return None, f"tmux did not answer within {BOX_TIMEOUT} s"
+        finally:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                tmux_run("kill-server")
+
+
+def box_shows_whole(rows, text):
+    """Whether the box on the screen ROWS shows TEXT whole: each of its characters but the blanks and line breaks, in order.
+
+    dialog breaks the lines at blanks of its own choosing and leaves out
+    what does not fit below the last row of the box, so only the characters
+    between the blanks are compared. Each row of the box lies between two
+    characters of the frame, which it loses before the rows are read one
+    after the other. The frame is drawn with lines from Unicode or, without
+    a UTF-8 locale, with the letters that stand for them, and either way it
+    takes one character at each end of a row.
+    """
+    shown = "".join("".join(row.strip()[1:-1].split()) for row in rows)
+    return "".join(text.split()) in shown
+
+
+def screen_box(rows):
+    """The rows of ROWS that hold anything, less the blanks in front of them all, to show the box in a message."""
+    filled = [row.rstrip() for row in rows if row.strip()]
+    indent = min((len(row) - len(row.lstrip()) for row in filled), default=0)
+    return "\n".join(row[indent:] for row in filled)
+
+
+def check_validation_box_text(out_errors):
+    """validation_box_text() builds the text as ask-for-setting does: a line break, the line above the expression, a blank line, and the expression with the name of the step in angle brackets in place of each $_.
+
+    The text decides where dialog breaks the lines, and a text shorter than
+    the installer's would let an expression pass that the box hides. The
+    blanks in place of the hyphens matter as well: dialog breaks a line at
+    a blank, as between <Host and Name>, but not after a hyphen.
+    """
+    got = validation_box_text("host-name", "$_.chars <= 63 and not $_.ends-with('-')")
+    expected = f"\n{BOX_HEADER}\n\n<host name>.chars <= 63 and not <host name>.ends-with('-')"
+    if got != expected:
+        out_errors.append(f"❌ validation_box_text() builds {got!r}; expected {expected!r}, the text that "
+                          f"ask-for-setting shows.")
+
+
+def box_faults(dialog, tmux, steps, out_errors):
+    """Reports each of STEPS, at any depth of their categories, whose box does not show the whole expression of its extra-validation, or for which DIALOG draws no box in a pane of TMUX.
+
+    Steps whose boxes come out alike, such as the two that ask for
+    host-name, share one drawing.
+    """
+    drawn = {}
+    for path, step in installation_steps(steps):
+        if not step.get('extra-validation'):
+            continue
+        text = validation_box_text(step.get('name', ''), step['extra-validation'])
+        if text not in drawn:
+            drawn[text] = draw_box(dialog, tmux, text)
+        rows, problem = drawn[text]
+        if problem:
+            out_errors.append(f"❌ dialog draws no box for the extra-validation of step '{path}': {problem}")
+        elif not box_shows_whole(rows, text):
+            out_errors.append(f"❌ The box that step '{path}' shows where an input breaks its extra-validation, "
+                              f"{BOX_WIDTH} by {BOX_HEIGHT} characters, does not show the whole expression:\n"
+                              f"{screen_box(rows)}")
+
+
+def check_box_faults(dialog, tmux, out_errors):
+    """box_faults() reports a step whose box hides the end of its expression, among the categories of another step, and passes a step whose expression the box shows whole.
+
+    check_extra_validation_box rests on it, and on the expressions of the
+    configuration alone it would also pass if box_faults() found every
+    expression whole, or never looked into the categories. The long
+    expression, probe-1 and probe-2 and so on up to probe-40, takes twice
+    as many rows as the box has for it, so that where the box cuts it off
+    does not depend on where dialog breaks the lines.
+    """
+    long_rule = " and ".join(f"probe-{number}" for number in range(1, 41))
+    steps = [{'name': 'probe-short', 'type': 'ask-for-setting', 'extra-validation': '50 <= $_ <= 2000'},
+             {'name': 'probe-categories', 'type': 'categories', 'categories': [
+                 {'name': 'probe-long', 'type': 'ask-for-setting', 'extra-validation': long_rule}]}]
+    found = []
+    box_faults(dialog, tmux, steps, found)
+    if len(found) != 1 or "'probe-categories → probe-long'" not in found[0]:
+        out_errors.append(f"❌ box_faults() reports {found!r} of a step whose expression the box holds and of one "
+                          f"among the categories of another whose expression is twice too long for it; expected "
+                          f"one error, for 'probe-categories → probe-long'.")
+
+
+def check_extra_validation_box(steps, out_errors):
+    """The box that a step shows where an input breaks its extra-validation shows the whole expression, drawn by the real dialog in tmux as the installer draws it, and the check skips where dialog or tmux is missing.
+
+    The box keeps its size, 70 by 11 characters, however long the
+    expression. dialog leaves out the rows that do not fit and shows no
+    more of them than a percentage in the frame, so the user would read a
+    rule that breaks off in the middle. When this check came about, the
+    expressions of host-name and user-name filled the box to its last row.
+    dialog also reads a backslash followed by n as a line break, and the
+    line breaks of a text that holds such a pair as blanks, so the box
+    would not show the pair in an expression either. Only dialog can tell
+    where it breaks the lines: a model of it in Python would be a second
+    dialog, wrong exactly where it differs from the first. The workflows
+    install dialog and tmux, so the check runs in the CI, and its skip
+    would be an error there.
+    """
+    dialog, tmux = shutil.which("dialog"), shutil.which("tmux")
+    if dialog is None or tmux is None:
+        missing = " and no ".join(name for name, found in (("dialog", dialog), ("tmux", tmux)) if found is None)
+        skip("dialog-tmux", f"No {missing} here: skipping the check that the box of each extra-validation shows the "
+             f"whole expression.", out_errors)
+        return
+    check_box_faults(dialog, tmux, out_errors)
+    box_faults(dialog, tmux, steps, out_errors)
+
+
+print("🔍 Checking that the box of every extra-validation shows the whole expression...")
+extra_validation_box_errors = []
+check_validation_box_text(extra_validation_box_errors)
+check_extra_validation_box(config.get('installation-steps', []), extra_validation_box_errors)
+for line in extra_validation_box_errors:
+    print(line)
+if extra_validation_box_errors:
+    errors = True
+
+# ---------------------------------------------------------------------------
+# The rule for the name of the computer.
+#
+# Two steps ask for host-name, at the top for profile-developer and under
+# Advanced Settings, and the installer writes the answer to /etc/hostname on
+# every machine. Both used to check it with validation="name", the rule for
+# user names, which let an underscore through and refused a leading digit and
+# a name of more than 32 characters.
+# ---------------------------------------------------------------------------
+
+HOST_NAME = 'host-name'
+
+# Each name the rule is tried on, whether the rule accepts it, and what makes
+# it a case of its own. A computer name is one label of DNS, as RFC 1123 and
+# hostname(5) describe it: 1 to 63 characters, each a lowercase letter from a
+# to z, a digit or a hyphen, the first and the last no hyphen. It consists
+# neither of digits only nor of 0x followed by hexadecimal digits, since
+# getaddrinfo, and with it ping, ssh and every other program, reads such a
+# name as an IPv4 address. 0x, 0xford and a0x1 hold 0x and are names all the
+# same: getaddrinfo gives none of them an address. Without them, a rule that
+# refused every name beginning with 0x, as /^ 0x / does, or one that lost the
+# ^ or the $ around 0x and the hexadecimal digits, would pass, since 0xcafe is
+# the only name it has to refuse for its 0x.
+HOST_NAME_CASES = (
+    ("ditana-ohgai", True, "has the shape of the names that generate-host-name makes up and the box offers"),
+    ("web-01", True, "holds lowercase letters, a hyphen and digits"),
+    ("1st-floor", True, "begins with a digit, as RFC 1123 allows"),
+    ("a", True, "has a single character"),
+    ("24-7", True, "holds digits and a hyphen and so is a name to getaddrinfo"),
+    ("0x", True, "is 0x with no hexadecimal digit after it and so is a name to getaddrinfo"),
+    ("0xford", True, "goes on past the hexadecimal digits after its 0x and so is a name to getaddrinfo"),
+    ("a0x1", True, "holds 0x and a hexadecimal digit, but not at its beginning, and so is a name to getaddrinfo"),
+    ("a--b", True, "holds two hyphens in a row, as RFC 1123 allows"),
+    ("x" * 63, True, "has 63 characters, as many as a label of DNS may have"),
+    ("", False, "is empty"),
+    ("1234", False, "consists of digits only and so is the address 0.0.4.210 to ping"),
+    ("0xcafe", False, "is 0x followed by hexadecimal digits and so is the address 0.0.202.254 to ping"),
+    ("x" * 64, False, "has 64 characters, one more than a label of DNS may have"),
+    ("web_01", False, "holds an underscore, as the rule for user names allows"),
+    ("Web-01", False, "holds an uppercase letter"),
+    ("-web", False, "begins with a hyphen"),
+    ("web-", False, "ends with a hyphen"),
+    ("web.example", False, "holds a dot and so is two labels"),
+    ("web 01", False, "holds a blank"),
+    ("café", False, "holds a letter outside ASCII"),
+    ("web\u0663", False, "holds a digit outside ASCII, the Arabic-Indic three"),
+)
+
+# Evaluates the rule, its first argument, on each name after it, the way
+# ask-for-setting in AskForSetting.rakumod of the installer evaluates an
+# extra-validation: in a given block that makes the name $_. Prints a line for
+# each name, True or False, or "died:" and the first line of what the rule
+# died of.
+RULE_PROBE = r'''use v6.d;
+use MONKEY-SEE-NO-EVAL;
+my ($rule, @names) = @*ARGS;
+for @names -> $name {
+    my $passes = try { given $name { so EVAL $rule } };
+    put $! ?? "died: {$!.message.lines.head}" !! $passes;
+}
+'''
+
+# The time raku may take for all names of HOST_NAME_CASES. It takes about a
+# second.
+RULE_PROBE_TIMEOUT = 60
+
+# The variable that rule_verdicts sets to 1 for raku. It keeps the specializer
+# of MoarVM off, which from about the 150th name of a run on makes $_ inside
+# the EVAL Any (see check_rule_probe_specializer_off).
+RULE_PROBE_SWITCH = 'MVM_SPESH_DISABLE'
+
+# The values of validation that the installer knows. It passes over any other
+# without a word.
+KNOWN_VALIDATIONS = ('name', 'integer', 'number')
+
+# What check_host_name_steps says of a validation beside the rule, for one of
+# KNOWN_VALIDATIONS and for any other value.
+ADDS_A_RULE = "adds a rule of its own to the extra-validation"
+PASSED_OVER = "which the installer passes over without a word"
+
+
+def host_name_steps(steps):
+    """Each of STEPS that asks for host-name, at any depth of their categories, as (path, step), the path written as walk_installation_step() writes it."""
+    return [(path, step) for path, step in installation_steps(steps)
+            if step.get('type') == 'ask-for-setting' and step.get('name') == HOST_NAME]
+
+
+def last_paragraph(text):
+    """The last of the paragraphs of TEXT, which blank lines separate, or the empty string where TEXT has none."""
+    paragraphs = [part.strip() for part in re.split(r'\n[ \t]*\n', text) if part.strip()]
+    return paragraphs[-1] if paragraphs else ""
+
+
+def check_host_name_steps(steps, out_errors):
+    """Both steps that ask for host-name check it with the same extra-validation and no validation, and end their text with the same paragraph.
+
+    The two steps set the one setting, so a rule that differed between them
+    would let a name through the one box that the other refuses. The
+    installer knows three values of validation, name, integer and number,
+    and passes over any other without a word, the ISOs already published
+    included, whereas every installer evaluates extra-validation. So the
+    rule for computer names is an extra-validation, and a validation beside
+    it would either add a rule of its own or read as a rule that nothing
+    applies: name, the rule for user names, would refuse a leading digit
+    again, and integer and number turn the answer into a number. Where a
+    name breaks the rule, the box shows the line "Your input does not pass
+    the validation:" and the expression, with <Host Name> in place of $_,
+    and nothing else, so the last paragraph of each text states the rule in
+    words, the same in both. Fewer than two such steps leave nothing to
+    compare, and the check would pass on any rule.
+    """
+    found = host_name_steps(steps)
+    if len(found) < 2:
+        out_errors.append(f"❌ {len(found)} step(s) ask for {HOST_NAME}, {[path for path, _ in found]!r}; expected "
+                          f"two, at the top for profile-developer and under Advanced Settings, whose rules the "
+                          f"check compares.")
+    for path, step in found:
+        if step.get('validation') in KNOWN_VALIDATIONS:
+            out_errors.append(f"❌ Step '{path}' checks {HOST_NAME} with validation={step['validation']!r}, which "
+                              f"{ADDS_A_RULE}: name is the rule for user names, and integer and number turn the "
+                              f"answer into a number.")
+        elif 'validation' in step:
+            out_errors.append(f"❌ Step '{path}' has validation={step['validation']!r} beside the extra-validation of "
+                              f"{HOST_NAME}, a value {PASSED_OVER}, as it does every value but name, integer and "
+                              f"number, so it reads as a rule that nothing applies.")
+        if not step.get('extra-validation'):
+            out_errors.append(f"❌ Step '{path}' has no extra-validation, so its box lets any name for {HOST_NAME} "
+                              f"through.")
+    if len({step.get('extra-validation') for _, step in found}) > 1:
+        listed = "; ".join(f"'{path}' has {step.get('extra-validation')!r}" for path, step in found)
+        out_errors.append(f"❌ The steps that ask for {HOST_NAME} check it with different rules: {listed}.")
+    if len({last_paragraph(step.get('instruction', '')) for _, step in found}) > 1:
+        listed = "; ".join(f"'{path}' ends with {last_paragraph(step.get('instruction', ''))!r}"
+                           for path, step in found)
+        out_errors.append(f"❌ The steps that ask for {HOST_NAME} end their text with different paragraphs, where "
+                          f"each states the rule in words: {listed}.")
+
+
+def check_host_name_validation_reported(out_errors):
+    """check_host_name_steps says what a validation beside the rule does: name, integer and number add a rule of their own, and the installer passes over any other value without a word.
+
+    No step of the configuration has a validation for host-name, so the
+    check runs on two steps made up for the purpose, alike but for the
+    validation of the first. hostname stands for a value the installer does
+    not know, one that reads like a rule for computer names. Said of such a
+    value, "adds a rule of its own" would send whoever reads the message
+    looking for a rule that no installer applies, the ISOs already published
+    included.
+    """
+    step = {'name': HOST_NAME, 'type': 'ask-for-setting', 'extra-validation': 'True', 'instruction': 'The rule.'}
+    cases = (('name', ADDS_A_RULE, PASSED_OVER), ('integer', ADDS_A_RULE, PASSED_OVER),
+             ('number', ADDS_A_RULE, PASSED_OVER), ('hostname', PASSED_OVER, ADDS_A_RULE))
+    for value, says, not_says in cases:
+        found = []
+        check_host_name_steps([dict(step, validation=value), step], found)
+        if len(found) != 1 or f"validation={value!r}" not in found[0] or says not in found[0] or not_says in found[0]:
+            out_errors.append(f"❌ check_host_name_steps reports {found!r} of a step with validation={value!r} beside "
+                              f"the rule; expected one error saying of the value '{says}' and not '{not_says}'.")
+
+
+def rule_verdicts(raku, rule, names):
+    """What the extra-validation RULE makes of each of NAMES under RAKU, as (verdicts, None), or (None, why) where raku gives no verdict for each name.
+
+    A verdict is "True", "False" or "died: " and the first line of what the
+    rule died of, in the order of NAMES. raku takes every argument after
+    the program of -e for an argument of the program, even one that begins
+    with a hyphen, so each name reaches the rule as it is. raku runs with
+    MVM_SPESH_DISABLE=1, without which the verdicts from about the 150th
+    name on would be those of $_ as Any.
+    """
+    try:
+        run = subprocess.run([raku, "-e", RULE_PROBE, rule, *names], stdin=subprocess.DEVNULL, capture_output=True,
+                             encoding="utf-8", errors="replace", timeout=RULE_PROBE_TIMEOUT,
+                             env=dict(os.environ, **{RULE_PROBE_SWITCH: "1"}))
+    except subprocess.TimeoutExpired:
+        return None, f"raku gave no verdict within {RULE_PROBE_TIMEOUT} s"
+    verdicts = run.stdout.splitlines()
+    if run.returncode != 0 or len(verdicts) != len(names):
+        return None, (f"raku exits with {run.returncode} after {len(verdicts)} verdicts for {len(names)} names: "
+                      f"{run.stderr.strip()[:500]!r}")
+    return verdicts, None
+
+
+def check_rule_probe_specializer_off(out_errors):
+    """rule_verdicts runs raku with MVM_SPESH_DISABLE=1, which keeps the specializer of MoarVM off.
+
+    From about the 150th name of a run on, the specializer optimizes the
+    loop of RULE_PROBE, and $_ inside the EVAL is Any from then on: with
+    Rakudo 2026.11, the rule for computer names died on each name from
+    there to the end of the run, of "No such method 'chars' for invocant of
+    type 'Any'", and check_host_name_rule would have blamed the rule. The
+    first name it died on was about the 150th, and which one varied from
+    run to run. With the specializer off, each of 1000 names got the
+    verdict it gets alone. A run long enough to show the fault takes
+    seconds, and where it begins depends on the speed of the machine, so
+    the rule this check hands to rule_verdicts asks raku whether the switch
+    is set. Where raku is missing, check_host_name_rule skips, and this
+    check with it.
+    """
+    raku = shutil.which("raku")
+    if raku is None:
+        return
+    verdicts, problem = rule_verdicts(raku, f"(%*ENV<{RULE_PROBE_SWITCH}> // '') eq '1'", ["probe"])
+    if verdicts != ["True"]:
+        out_errors.append(f"❌ rule_verdicts runs raku without {RULE_PROBE_SWITCH}=1 ({problem or verdicts}): from "
+                          f"about the 150th name of a run on, the specializer of MoarVM makes $_ inside the EVAL Any, "
+                          f"and the check would blame the rule for what it makes of the names.")
+
+
+def check_host_name_rule(steps, out_errors):
+    """The rule for computer names accepts and refuses each name of HOST_NAME_CASES as it should, under the real raku, and the check skips where raku is missing.
+
+    The rule is Raku code, and only raku can tell what it makes of a name:
+    a copy of the rule in Python would be a second rule, wrong exactly
+    where it differs from the first. raku evaluates the rule as the
+    installer does, with the name as $_, and where the two steps carry
+    different rules, each is tried. A rule that dies on a name fails as
+    well, since the installer would die with it. The container of the CI
+    has no raku: neither core nor extra holds it, and Ditana installs
+    rakudo-bin from its own repository. So the workflows expect the skip.
+    """
+    raku = shutil.which("raku")
+    if raku is None:
+        skip("raku", f"No raku here: skipping the check of which names the rule for computer names in {HOST_NAME} "
+             f"accepts.", out_errors)
+        return
+    rules = sorted({step['extra-validation'] for _, step in host_name_steps(steps) if step.get('extra-validation')})
+    names = [name for name, _, _ in HOST_NAME_CASES]
+    for rule in rules:
+        label = f"The extra-validation of {HOST_NAME}" + (f", {rule!r}," if len(rules) > 1 else "")
+        verdicts, problem = rule_verdicts(raku, rule, names)
+        if problem:
+            out_errors.append(f"❌ {label} could not be tried on the names: {problem}")
+            continue
+        for (name, accepted, why), verdict in zip(HOST_NAME_CASES, verdicts):
+            if verdict.startswith("died:"):
+                out_errors.append(f"❌ {label} dies on {name!r}, which {why}: {verdict[len('died:'):].strip()}")
+            elif (verdict == "True") != accepted:
+                out_errors.append(f"❌ {label} {'refuses' if accepted else 'accepts'} {name!r}, which {why}; it "
+                                  f"should {'accept' if accepted else 'refuse'} it.")
+
+
+print("🔍 Checking the rule for computer names in host-name...")
+host_name_errors = []
+check_host_name_steps(config.get('installation-steps', []), host_name_errors)
+check_host_name_validation_reported(host_name_errors)
+check_rule_probe_specializer_off(host_name_errors)
+check_host_name_rule(config.get('installation-steps', []), host_name_errors)
+for line in host_name_errors:
+    print(line)
+if host_name_errors:
+    errors = True
+
+# ---------------------------------------------------------------------------
 # Applications launched from waybar are required to persist beyond its
 # lifespan.
 #
