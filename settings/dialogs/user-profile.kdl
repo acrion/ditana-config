@@ -51,7 +51,7 @@ Additional editor tooling is preinstalled and several settings useful for debugg
   long-description="""
 Server (for headless installations): virtual machines used as build hosts, home servers, NAS guests on hypervisors such as Synology / Proxmox, and similar setups.
 
-No desktop environment, no browser, no office suite, no terminal emulator package. All other Ditana defaults are unchanged - including LTS-kernel ZFS, automatic snapshots, firewalld, and the SSH server.
+No desktop environment, no browser, no office suite, no terminal emulator package, and the ZFS ARC cache is not limited («Limit ZFS ARC cache size» under «Storage & File System Options»), so OpenZFS may use nearly all memory for caching. All other Ditana defaults are unchanged - including LTS-kernel ZFS, automatic snapshots, firewalld, and the SSH server.
 
 Ditana intentionally does not preinstall any specific server software here (no nginx, no database, no container runtime); it is not specified what kind of server this will become.
 """ \
