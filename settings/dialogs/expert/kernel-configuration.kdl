@@ -25,8 +25,9 @@
 - name="kernel-option-vfsca" \
   dialog-name="General Kernel Configuration" \
   short-description="Reduce background reclaiming of file system cache (vm.vfs_cache_pressure 100 -> 50)" \
-  long-description="Reduce background reclaiming of file system cache: Retains more file system metadata in memory for faster access, increasing RAM usage." \
+  long-description="Reduce background reclaiming of file system cache: Retains more file system metadata in memory for faster access, increasing RAM usage. Not available while «Keep more ZFS metadata in RAM for walks over many files» (Storage & File System Options) is selected, which sets this value to 500 instead." \
   spdx-identifiers="GPL-2.0-only" \
+  available="`NOT zfs-metadata-for-file-walks`" \
   default-value="`total-ram-gib >= 24`" {
     sysctl {
         - "vm.vfs_cache_pressure" "50"
