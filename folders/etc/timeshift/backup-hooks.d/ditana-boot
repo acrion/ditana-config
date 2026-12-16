@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026 acrion innovations GmbH
+# Authors: Stefan Zipproth, s.zipproth@acrion.ch
+#
+# This file is part of ditana-config, see https://github.com/acrion/ditana-config
+#
+# ditana-config is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# ditana-config is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with ditana-config. If not, see <https://www.gnu.org/licenses/>.
+
+# Copies /boot into every btrfs snapshot that Timeshift takes, as the directory
+# "boot" beside the subvolume @. Once a snapshot is complete, Timeshift runs
+# each executable in /etc/timeshift/backup-hooks.d through run-parts, with
+# TS_SNAPSHOT_PATH naming the directory of the snapshot; run-parts silently
+# passes over a file whose name holds a dot.
+#
+# In btrfs mode Timeshift snapshots the subvolume @ alone, and /boot is a
+# partition of its own on Ditana, ext4. On a UEFI system the EFI system
+# partition is mounted below it at /boot/efi; on a BIOS system there is none.
+# A restore across a kernel update would bring back the modules of the old
+# kernel in /usr/lib/modules and leave the new kernel and its initramfs in
+# /boot, and the system would start a kernel it has no modules for. The
+# restore hook of the same name in /etc/timeshift/restore-hooks.d writes /boot
+# back from this copy, and runs this hook for the snapshot that Timeshift
+# takes before each restore, for which Timeshift runs no backup hooks.
+#
+# The EFI system partition stays out: it may hold the bootloaders of other
+# systems, and a kernel update leaves it alone. GRUB's modules in /boot/grub go
+# into the copy with the rest; they match the GRUB that the firmware starts as
+# long as grub-install has not run between the snapshot and its restore.
+#
+# The copy is written under a name of its own and renamed to "boot" once it is
+# complete, so that a copy cut short, as on a full disk, is never taken for one:
+# the snapshot then holds none, and restoring it leaves /boot as it is.
+#
+# Nothing happens for a snapshot without @, one that Timeshift takes in rsync
+# mode, which copies /boot along with the rest, nor where /boot is no mount
+# point of its own and @ holds it already.
+#
+# It ends with status 1 where it could not copy /boot; run-parts reports that,
+# and Timeshift goes on regardless.
+#
+# DITANA_ROOT is prefixed to /boot, enabling tests to direct the script toward
+# a directory of their choosing.
+
+set -uo pipefail
+
+root=${DITANA_ROOT:-}
+snapshot=${TS_SNAPSHOT_PATH:-}
+
+[[ -n $snapshot && -d $snapshot/@ ]] || exit 0
+mountpoint -q "$root/boot" || exit 0
+
+copy=$snapshot/boot
+rm -rf -- "$copy.partial"
+if rsync -aH --numeric-ids --one-file-system --exclude=/efi -- "$root/boot/" "$copy.partial/" \
+        && mv -T -- "$copy.partial" "$copy"; then
+    printf '%s: copied /boot into the snapshot %s.\n' "${0##*/}" "${snapshot##*/}"
+    exit 0
+fi
+rm -rf -- "$copy.partial"
+printf '%s: could not copy /boot into the snapshot %s: restoring that snapshot will leave /boot as it is then.\n' \
+    "${0##*/}" "${snapshot##*/}" >&2
+exit 1

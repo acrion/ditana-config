@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026 acrion innovations GmbH
+# Authors: Stefan Zipproth, s.zipproth@acrion.ch
+#
+# This file is part of ditana-config, see https://github.com/acrion/ditana-config
+#
+# ditana-config is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# ditana-config is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with ditana-config. If not, see <https://www.gnu.org/licenses/>.
+
+# Writes /boot back after Timeshift has restored a btrfs snapshot, from the
+# copy that the backup hook of the same name in /etc/timeshift/backup-hooks.d
+# put beside the subvolume @ of the snapshot: as /boot was when the snapshot
+# was taken, without a kernel that came only later, and with the EFI system
+# partition at /boot/efi left alone. Once it has put a copy of the snapshot's
+# @ in place, Timeshift runs each executable in /etc/timeshift/restore-hooks.d
+# through run-parts, with TS_SNAPSHOT_PATH naming the directory of the
+# snapshot; run-parts silently passes over a file whose name holds a dot.
+# These are the hooks of the system that runs Timeshift: on the running
+# system those of its own /etc, and in the rescue system of the installation
+# medium, which runs «timeshift --restore» inside the installed system mounted
+# below /mnt, those of the installed system.
+#
+# Before it overwrites /boot, it copies /boot into the snapshot that Timeshift
+# takes of the system before each restore, "Before restoring ...", by running
+# that backup hook for it. Timeshift moves the subvolume @ there but runs no
+# backup hooks for it, and whoever undoes the restore would otherwise run into
+# the very mismatch this hook exists to prevent. That snapshot is the one
+# whose @ is the subvolume mounted at /. Where it holds a copy already, it
+# keeps that copy: Timeshift reuses the snapshot for another restore before
+# the next reboot, and /boot then holds what the earlier restore wrote, not
+# what belongs to that @. Where it is the restored snapshot itself, because a
+# restore is undone before the next reboot, its copy goes back into /boot, and
+# there is nothing to copy first.
+#
+# /boot stays as it is, with a line saying why,
+#
+# - where the copy into "Before restoring ..." fails, as on a full disk,
+# - where the snapshot holds no copy, as one taken before these hooks were
+#   installed or one whose copy failed,
+# - where no snapshot holds the subvolume mounted at /: Timeshift restored
+#   another system than the one this /boot belongs to, such as one on another
+#   disk, and
+# - where the @ that starts next is no snapshot of the restored one: Timeshift
+#   goes on to its restore hooks also where it failed to put that copy in
+#   place.
+#
+# A copy into "Before restoring ..." that fails keeps /boot from being written
+# back because nothing would hold the /boot that belongs to the @ there any
+# more: undoing the restore could not bring it back, and another restore before
+# the next reboot would copy the wrong one into that snapshot. The restored
+# system may have no modules for the kernel in /boot then. Restoring the same
+# snapshot again before the next reboot, with room on the disk by then, makes
+# the copy and writes /boot back.
+#
+# Where the restored system has no modules for the kernel in /boot and does not
+# start, the rescue system of the installation medium repairs it from Ditana
+# 0.9.5 on. An older medium, whose installer installs these hooks as well,
+# offers a restore and a shell there.
+#
+# Nothing happens for a restore in rsync mode, which restores /boot along with
+# the rest and names no snapshot in TS_SNAPSHOT_PATH, nor where /boot is no
+# mount point of its own and @ holds it.
+#
+# It ends with status 1 where it could not copy /boot into "Before restoring
+# ..." or not write /boot back, or where Timeshift did not put the copy of @ in
+# place; run-parts reports that, and Timeshift goes on regardless.
+#
+# DITANA_ROOT is prefixed to /boot, to /etc and to /, enabling tests to direct
+# the script toward a directory of their choosing.
+
+set -uo pipefail
+
+root=${DITANA_ROOT:-}
+snapshot=${TS_SNAPSHOT_PATH:-}
+
+say() {
+    printf '%s: %s\n' "${0##*/}" "$1"
+}
+
+complain() {
+    printf '%s: %s\n' "${0##*/}" "$1" >&2
+}
+
+# Prints the field FIELD, such as "UUID" or "Parent UUID", of the subvolume at
+# PATH, as «btrfs subvolume show PATH» gives it, or nothing where PATH is no
+# subvolume.
+subvolume_field() {
+    btrfs subvolume show "$1" 2>/dev/null | sed -n "s/^[[:space:]]*$2:[[:space:]]*//p"
+}
+
+# Where to turn when the restored system does not start, whichever medium is at
+# hand.
+rescue="Should the restored system not start, the rescue system of the installation medium helps: from Ditana 0.9.5 on it repairs a kernel without modules, while an older medium offers a restore and a shell there."
+
+[[ -n $snapshot && -d $snapshot/@ ]] || exit 0
+mountpoint -q "$root/boot" || exit 0
+
+current=$(subvolume_field "$root/" UUID)
+before=""
+if [[ -n $current && $current != - ]]; then
+    for dir in "${snapshot%/*}"/*/; do
+        dir=${dir%/}
+        if [[ -d $dir/@ && $(subvolume_field "$dir/@" UUID) == "$current" ]]; then
+            before=$dir
+            break
+        fi
+    done
+fi
+if [[ -z $before ]]; then
+    say "neither ${snapshot##*/} nor a snapshot beside it holds the system mounted at /, so it cannot be told whether this /boot belongs to the system restored: leaving /boot as it is."
+    exit 0
+fi
+
+if [[ $before != "$snapshot" && ! -e $before/boot ]] \
+        && ! TS_SNAPSHOT_PATH=$before "$root/etc/timeshift/backup-hooks.d/ditana-boot"; then
+    complain "writing /boot back now would lose the /boot that belongs to the snapshot ${before##*/}: leaving /boot as it is. The restored system may have no modules for the kernel there, so before restarting, make room on the disk and restore the snapshot ${snapshot##*/} once more."
+    exit 1
+fi
+
+if [[ ! -d $snapshot/boot ]]; then
+    say "the snapshot ${snapshot##*/} holds no copy of /boot, as one taken before Ditana copied /boot into its snapshots, or one whose copy failed: leaving /boot as it is. $rescue"
+    exit 0
+fi
+
+restored=$(subvolume_field "$snapshot/@" UUID)
+next=$(subvolume_field "${snapshot%/timeshift-btrfs/snapshots/*}/@" "Parent UUID")
+if [[ -z $restored || $next != "$restored" ]]; then
+    complain "the subvolume @ that starts next is no snapshot of the one in ${snapshot##*/}, so Timeshift did not restore it: leaving /boot as it is."
+    exit 1
+fi
+
+# --checksum compares what the files hold: rsync takes a file of the same size
+# and the same second of modification for unchanged otherwise, and GRUB's
+# environment block, for one, always has the same size.
+if ! rsync -aH --numeric-ids --one-file-system --delete --checksum --exclude=/efi -- \
+        "$snapshot/boot/" "$root/boot/"; then
+    complain "could not write /boot back from the snapshot ${snapshot##*/}, so it may hold parts of both now. $rescue"
+    exit 1
+fi
+say "wrote /boot back as it was when the snapshot ${snapshot##*/} was taken."

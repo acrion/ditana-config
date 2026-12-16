@@ -25,9 +25,11 @@ jobs:
       DITANA_EXPECTED_SKIPS: user-manager german-locale raku
     steps:
       # git precedes the checkout, which would otherwise fetch the sources
-      # without .git.
+      # without .git. The checks of the Timeshift hooks for /boot run the real
+      # rsync, which the hooks copy with; without it they would skip, and in CI
+      # a skip constitutes an error.
       - name: Install the tools
-        run: pacman -Syu --noconfirm git rust kdlfmt shellcheck pre-commit
+        run: pacman -Syu --noconfirm git rust kdlfmt shellcheck pre-commit rsync
 
       # The routing check starts the genuine xdg-desktop-portal using the
       # portals and the *-portals.conf files from niri, COSMIC, XFCE, and

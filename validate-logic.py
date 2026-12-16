@@ -7539,6 +7539,796 @@ if zpool_errors:
     errors = True
 
 # ---------------------------------------------------------------------------
+# The Timeshift hooks that copy /boot into every btrfs snapshot and write it
+# back when the snapshot is restored.
+#
+# The checks run the hooks as Timeshift does, with TS_SNAPSHOT_PATH naming a
+# snapshot, against a system in a temporary directory: its root, which
+# DITANA_ROOT names, with /boot and the EFI system partition below it at
+# /boot/efi, and the top level of its btrfs file system as Timeshift mounts it
+# below /run/timeshift, with the snapshots in timeshift-btrfs/snapshots. PATH
+# holds stand-ins for btrfs, mountpoint and rsync, the programs of
+# BOOT_HOOK_TOOLS, and nothing else, so that no check can reach the /boot of
+# the machine that runs them. The stand-in for rsync runs the real one.
+# ---------------------------------------------------------------------------
+
+TIMESHIFT_BOOT_SETTING = 'configure-automatic-snapshots-btrfs-boot'
+TIMESHIFT_BACKUP_HOOK = '/etc/timeshift/backup-hooks.d/ditana-boot'
+TIMESHIFT_RESTORE_HOOK = '/etc/timeshift/restore-hooks.d/ditana-boot'
+
+# The directories whose executables Timeshift runs through run-parts, after
+# each snapshot and after each restore.
+TIMESHIFT_HOOK_DIRS = ('/etc/timeshift/backup-hooks.d/', '/etc/timeshift/restore-hooks.d/')
+
+# The names that run-parts runs when called as Timeshift calls it, without
+# --lsbsysinit or --regex: the run-parts of debianutils, which Arch ships as
+# the package run-parts, silently passes over any other file.
+RUN_PARTS_NAME_RE = re.compile(r'[A-Za-z0-9_-]+')
+
+# The programs that the hooks call besides btrfs, mountpoint and rsync, bash
+# for their #! line among them.
+BOOT_HOOK_TOOLS = ('bash', 'sed', 'rm', 'mv')
+
+# How long a run of a hook may take before a check considers it stalled.
+BOOT_HOOK_TIMEOUT = 30
+
+# Snapshot names as Timeshift gives them: an older snapshot, the one that is
+# restored, and the one that Timeshift takes before the restore, "Before
+# restoring ...".
+OLDER_SNAPSHOT = '2026-12-01_08-00-00'
+RESTORED_SNAPSHOT = '2026-12-10_09-00-00'
+BEFORE_RESTORING = '2026-12-11_17-30-00'
+
+# The UUIDs of the subvolumes: the one mounted at /, which Timeshift moves into
+# "Before restoring ...", the @ of the older and of the restored snapshot, both
+# snapshots of an earlier state of the system, the @ that Timeshift puts in
+# place of the system, a snapshot of the restored one, and the @ of another
+# system, which Timeshift moves into "Before restoring ..." where it restores
+# that system.
+SYSTEM_UUID = '0b5f3c2e-5d41-4c6e-9a43-6f1d2e8c7a10'
+OLDER_UUID = '1c6a4d3f-6e52-4d7f-8b54-7a2e3f9d8b21'
+RESTORED_UUID = '2d7b5e4a-7f63-4e8a-9c65-8b3f4a0e9c32'
+NEXT_UUID = '3e8c6f5b-8a74-4f9b-8d76-9c4a5b1fad43'
+OTHER_UUID = '4f9d7a6c-9b85-4a0c-8e87-ad5b6c2fbe54'
+
+# /boot when the snapshot is taken: a kernel with its initramfs, microcode, and
+# GRUB with its configuration, a module and its environment block. The symlink
+# vmlinuz and the lost+found of ext4 are added by boot_system().
+BOOT_AT_SNAPSHOT = {
+    'vmlinuz-linux-lts': 'kernel 6.12.60\n',
+    'initramfs-linux-lts.img': 'initramfs of 6.12.60\n',
+    'intel-ucode.img': 'microcode 20261110\n',
+    'grub/grub.cfg': "menuentry 'Ditana GNU/Linux' { linux /vmlinuz-linux-lts }\n",
+    'grub/x86_64-efi/normal.mod': 'GRUB 2.14 module\n',
+    'grub/grubenv': '# GRUB Environment Block\nsaved_entry=0\n',
+}
+
+# /boot after a kernel update: the kernel and its initramfs replaced by files of
+# the same size, a second kernel added, GRUB's configuration listing it and its
+# environment block changed, and the microcode removed.
+BOOT_AFTER_UPDATE = {
+    'vmlinuz-linux-lts': 'kernel 6.12.61\n',
+    'initramfs-linux-lts.img': 'initramfs of 6.12.61\n',
+    'vmlinuz-linux': 'kernel 6.18.1\n',
+    'initramfs-linux.img': 'initramfs of 6.18.1\n',
+    'grub/grub.cfg': "menuentry 'Ditana GNU/Linux' { linux /vmlinuz-linux-lts }\n"
+                     "menuentry 'Ditana GNU/Linux, linux' { linux /vmlinuz-linux }\n",
+    'grub/x86_64-efi/normal.mod': 'GRUB 2.14 module\n',
+    'grub/grubenv': '# GRUB Environment Block\nsaved_entry=1\n',
+}
+
+# The EFI system partition, mounted at /boot/efi, before and after the update.
+EFI_AT_SNAPSHOT = {
+    'EFI/Ditana/grubx64.efi': 'GRUB 2.14 core\n',
+    'EFI/BOOT/BOOTX64.EFI': 'GRUB 2.14 fallback\n',
+}
+EFI_AFTER_UPDATE = {
+    'EFI/Ditana/grubx64.efi': 'GRUB 2.14 core, installed again\n',
+    'EFI/BOOT/BOOTX64.EFI': 'GRUB 2.14 fallback\n',
+    'EFI/Other/bootx64.efi': 'the bootloader of another system\n',
+}
+
+# The stand-in for btrfs: «btrfs subvolume show PATH» for the subvolumes of the
+# scenario, keyed by their real path, in the format of btrfs-progs 7.3, down to
+# the tabs; for any other path what btrfs-progs writes for one on another file
+# system, and status 1. It refuses any other call with status 2 and logs it.
+BTRFS_STAND_IN = r'''#!PYTHON -IS
+import json, os, sys
+
+args = sys.argv[1:]
+with open(os.environ["STUB_BOOT_SCENARIO"]) as f:
+    subvolumes = json.load(f)["subvolumes"]
+if len(args) != 3 or args[:2] != ["subvolume", "show"]:
+    with open(os.environ["STUB_BOOT_STRAY"], "a") as f:
+        f.write(json.dumps(["btrfs"] + args) + "\n")
+    print(f"stand-in btrfs: unexpected arguments {args}", file=sys.stderr)
+    sys.exit(2)
+subvolume = subvolumes.get(os.path.realpath(args[2]))
+if subvolume is None:
+    print(f"ERROR: not a btrfs filesystem: {args[2]}", file=sys.stderr)
+    sys.exit(1)
+print(subvolume["path"])
+print(f"\tName: \t\t\t{os.path.basename(subvolume['path'])}")
+print(f"\tUUID: \t\t\t{subvolume['uuid']}")
+print(f"\tParent UUID: \t\t{subvolume['parent']}")
+print("\tReceived UUID: \t\t-")
+print("\tCreation time: \t\t2026-12-10 09:00:00 +0100")
+print("\tSubvolume ID: \t\t256")
+print("\tGeneration: \t\t25")
+print("\tGen at creation: \t9")
+print("\tParent ID: \t\t5")
+print("\tTop level ID: \t\t5")
+print("\tFlags: \t\t\t-")
+print("\tSend transid: \t\t0")
+print("\tSend time: \t\t-")
+print("\tReceive transid: \t0")
+print("\tReceive time: \t\t-")
+print("\tSnapshot(s):")
+print("\tQuota group:\t\tn/a")
+'''
+
+# The stand-in for mountpoint: «mountpoint -q PATH» succeeds for the mount
+# points of the scenario, keyed by their real path, and fails with the status
+# of mountpoint for a directory that is none. It refuses any other call with
+# status 2 and logs it.
+MOUNTPOINT_STAND_IN = r'''#!PYTHON -IS
+import json, os, sys
+
+args = sys.argv[1:]
+with open(os.environ["STUB_BOOT_SCENARIO"]) as f:
+    mounts = json.load(f)["mounts"]
+if len(args) != 2 or args[0] != "-q":
+    with open(os.environ["STUB_BOOT_STRAY"], "a") as f:
+        f.write(json.dumps(["mountpoint"] + args) + "\n")
+    print(f"stand-in mountpoint: unexpected arguments {args}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0 if os.path.realpath(args[1]) in mounts else 32)
+'''
+
+# The stand-in for rsync: it runs the real rsync, and where the scenario names a
+# directory in fails_into and the destination, the last argument, lies below
+# it, fails afterwards with status 11, an error of file I/O, as when the disk
+# fills up halfway.
+RSYNC_STAND_IN = r'''#!PYTHON -IS
+import json, os, subprocess, sys
+
+args = sys.argv[1:]
+status = subprocess.run(["REAL_RSYNC"] + args).returncode
+with open(os.environ["STUB_BOOT_SCENARIO"]) as f:
+    fails_into = json.load(f)["fails_into"]
+destination = os.path.realpath(args[-1]) if args else ""
+if fails_into and (destination == fails_into or destination.startswith(fails_into + "/")):
+    sys.exit(11)
+sys.exit(status)
+'''
+
+
+def put_tree(path, files):
+    """Writes FILES, a map of paths relative to PATH to their content, below PATH."""
+    for name, content in files.items():
+        write_file(os.path.join(path, name), content)
+
+
+def boot_system(workdir):
+    """A system on btrfs with /boot on a partition of its own, in a new directory below WORKDIR, as the hooks find it after a snapshot.
+
+    Returns its paths: "base", the directory; "root", its root, which holds
+    /boot as BOOT_AT_SNAPSHOT has it, with the symlink vmlinuz to
+    vmlinuz-linux-lts and the empty lost+found of ext4 with the mode 0700, the
+    EFI system partition at /boot/efi as EFI_AT_SNAPSHOT has it, and the
+    backup hook of the repository at its place in /etc, which the restore
+    hook runs; "boot", its /boot; "top", the top level of its btrfs file
+    system; and "snapshots", where Timeshift keeps the snapshots there.
+    """
+    base = tempfile.mkdtemp(dir=workdir)
+    system = {"base": base, "root": os.path.join(base, "root"), "top": os.path.join(base, "top")}
+    system["boot"] = os.path.join(system["root"], "boot")
+    system["snapshots"] = os.path.join(system["top"], "timeshift-btrfs", "snapshots")
+    put_tree(system["boot"], BOOT_AT_SNAPSHOT)
+    os.symlink("vmlinuz-linux-lts", os.path.join(system["boot"], "vmlinuz"))
+    os.mkdir(os.path.join(system["boot"], "lost+found"))
+    os.chmod(os.path.join(system["boot"], "lost+found"), 0o700)
+    put_tree(os.path.join(system["boot"], "efi"), EFI_AT_SNAPSHOT)
+    hook = os.path.join(system["root"], TIMESHIFT_BACKUP_HOOK.lstrip("/"))
+    os.makedirs(os.path.dirname(hook))
+    os.symlink(os.path.abspath(repo_path(TIMESHIFT_BACKUP_HOOK)), hook)
+    os.makedirs(system["snapshots"])
+    return system
+
+
+def snapshot_dir(system, name, rsync_mode=False):
+    """The directory of the snapshot NAME of SYSTEM, created with its subvolume @ in timeshift-btrfs/snapshots, or with localhost/ in timeshift/snapshots as in rsync mode."""
+    if rsync_mode:
+        path = os.path.join(system["base"], "timeshift", "snapshots", name)
+        os.makedirs(os.path.join(path, "localhost"), exist_ok=True)
+    else:
+        path = os.path.join(system["snapshots"], name)
+        os.makedirs(os.path.join(path, "@"), exist_ok=True)
+    return path
+
+
+def boot_tree(path):
+    """tree_state() of the /boot at PATH, or of a copy of it, without the EFI system partition."""
+    return {name: entry for name, entry in tree_state(path).items() if name != "efi" and not name.startswith("efi/")}
+
+
+def tree_difference(got, expected):
+    """The paths in which the tree_state() GOT differs from EXPECTED: missing, added, or of another type, mode or content."""
+    return sorted(path for path in set(got) | set(expected) if got.get(path) != expected.get(path))
+
+
+def boot_hook_run(hook, system, snapshot, subvolumes, mounts=("boot", "boot/efi"), fails_into=None):
+    """Runs HOOK, TIMESHIFT_BACKUP_HOOK or TIMESHIFT_RESTORE_HOOK of the repository, for SYSTEM from boot_system(), as Timeshift runs it through run-parts.
+
+    TS_SNAPSHOT_PATH is SNAPSHOT, and stays unset where SNAPSHOT is None, as
+    for the restore hooks of rsync mode. DITANA_ROOT is the root of SYSTEM.
+    SUBVOLUMES maps a path to the UUID and the parent UUID of the subvolume
+    there, as the stand-in for btrfs reports them, and MOUNTS names the paths
+    below the root that the stand-in for mountpoint reports as mount points.
+    Where FAILS_INTO is set, rsync fails after doing its work wherever its
+    destination lies below FAILS_INTO.
+
+    Returns the exit status, stdout, stderr and the calls that a stand-in
+    refused, or None where the hook did not end within BOOT_HOOK_TIMEOUT
+    seconds. A hook that cannot be started, as one that is not executable,
+    ends with 126, as in a shell, and says why on stderr.
+    """
+    base = system["base"]
+    bin_dir = os.path.join(base, "bin")
+    if not os.path.isdir(bin_dir):
+        os.mkdir(bin_dir)
+        for name, source in (("btrfs", BTRFS_STAND_IN), ("mountpoint", MOUNTPOINT_STAND_IN),
+                             ("rsync", RSYNC_STAND_IN.replace("REAL_RSYNC", shutil.which("rsync"), 1))):
+            write_file(os.path.join(bin_dir, name), source.replace("PYTHON", sys.executable, 1))
+            os.chmod(os.path.join(bin_dir, name), 0o755)
+        for tool in BOOT_HOOK_TOOLS:
+            os.symlink(shutil.which(tool), os.path.join(bin_dir, tool))
+    scenario = os.path.join(base, "scenario.json")
+    stray = os.path.join(base, "stray.log")
+    if os.path.exists(stray):
+        os.remove(stray)
+
+    def shown(path):
+        return os.path.relpath(path, system["top"]) if path.startswith(system["top"] + "/") else "@"
+
+    write_file(scenario, json.dumps({
+        "subvolumes": {os.path.realpath(path): {"path": shown(path), "uuid": uuid, "parent": parent}
+                       for path, (uuid, parent) in subvolumes.items()},
+        "mounts": [os.path.realpath(os.path.join(system["root"], mount)) for mount in mounts],
+        "fails_into": os.path.realpath(fails_into) if fails_into else None,
+    }))
+    env = {"PATH": bin_dir, "DITANA_ROOT": system["root"], "STUB_BOOT_SCENARIO": scenario,
+           "STUB_BOOT_STRAY": stray}
+    if snapshot is not None:
+        env["TS_SNAPSHOT_PATH"] = snapshot
+    try:
+        res = subprocess.run([os.path.abspath(repo_path(hook))], env=env, stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=BOOT_HOOK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError as e:
+        return {"status": 126, "stdout": "", "stderr": f"cannot start {hook}: {e}", "stray": []}
+    return {"status": res.returncode, "stdout": res.stdout, "stderr": res.stderr,
+            "stray": [json.loads(line) for line in read_lines(stray)]}
+
+
+def expect_boot_run(label, run, out_errors, status=0):
+    """Whether RUN, a run of a hook that LABEL describes, ended with STATUS, called no stand-in in a way it refuses, wrote nothing to stderr where STATUS is 0 and something where it is not, reporting each of those that it did not."""
+    if run is None:
+        out_errors.append(f"❌ {label}: did not end within {BOOT_HOOK_TIMEOUT} s.")
+        return False
+    faults = []
+    if run["status"] != status:
+        faults.append(f"ended with status {run['status']}, expected {status}")
+    if status == 0 and run["stderr"]:
+        faults.append(f"wrote {run['stderr']!r} to stderr, although nothing failed")
+    if status != 0 and not run["stderr"]:
+        faults.append("said nothing on stderr about what failed")
+    if run["stray"]:
+        faults.append(f"called {run['stray']!r}, which no hook is to call")
+    for fault in faults:
+        out_errors.append(f"❌ {label}: {fault}; it printed {run['stdout']!r}.")
+    return not faults
+
+
+def boot_restore_system(workdir, out_errors, with_copy=True):
+    """A system just after Timeshift restored RESTORED_SNAPSHOT, taken before a kernel update, and the subvolumes for boot_hook_run().
+
+    The restored snapshot holds a copy of /boot as it was then, taken by the
+    backup hook, where WITH_COPY is set, and the older snapshot a copy of an
+    older /boot. /boot holds BOOT_AFTER_UPDATE, where the kernel and the
+    initramfs that replaced those of the snapshot keep their size and their
+    time of modification, as a file rewritten within the second does, and
+    the EFI system partition EFI_AFTER_UPDATE. Timeshift has moved the
+    subvolume mounted at / into BEFORE_RESTORING and put a snapshot of the
+    restored @ in its place at the top level.
+
+    Returns the system, the directories of the restored snapshot and of
+    "Before restoring ...", and the subvolumes, or None where the backup
+    hook failed to take the copy, which it reports to OUT_ERRORS.
+    """
+    system = boot_system(workdir)
+    older = snapshot_dir(system, OLDER_SNAPSHOT)
+    put_tree(os.path.join(older, "boot"), {"vmlinuz-linux-lts": "kernel 6.12.50\n"})
+    restored = snapshot_dir(system, RESTORED_SNAPSHOT)
+    if with_copy:
+        run = boot_hook_run(TIMESHIFT_BACKUP_HOOK, system, restored, {})
+        if not expect_boot_run("backup hook, taking the snapshot that the restore hook is checked with", run,
+                               out_errors):
+            return None
+    taken = {name: os.stat(os.path.join(system["boot"], name)) for name in BOOT_AT_SNAPSHOT}
+    for name in set(BOOT_AT_SNAPSHOT) - set(BOOT_AFTER_UPDATE):
+        os.remove(os.path.join(system["boot"], name))
+    put_tree(system["boot"], BOOT_AFTER_UPDATE)
+    for name in ("vmlinuz-linux-lts", "initramfs-linux-lts.img"):
+        os.utime(os.path.join(system["boot"], name), ns=(taken[name].st_atime_ns, taken[name].st_mtime_ns))
+    put_tree(os.path.join(system["boot"], "efi"), EFI_AFTER_UPDATE)
+    before = snapshot_dir(system, BEFORE_RESTORING)
+    os.makedirs(os.path.join(system["top"], "@"))
+    subvolumes = {
+        system["root"]: (SYSTEM_UUID, "-"),
+        os.path.join(before, "@"): (SYSTEM_UUID, "-"),
+        os.path.join(older, "@"): (OLDER_UUID, SYSTEM_UUID),
+        os.path.join(restored, "@"): (RESTORED_UUID, SYSTEM_UUID),
+        os.path.join(system["top"], "@"): (NEXT_UUID, RESTORED_UUID),
+    }
+    return system, restored, before, subvolumes
+
+
+def check_timeshift_boot_setting(all_settings, out_errors):
+    """configure-automatic-snapshots-btrfs-boot ships both hooks, by default exactly where Timeshift runs in btrfs mode: with configure-automatic-snapshots and btrfs-filesystem.
+
+    In btrfs mode Timeshift snapshots the subvolume @ alone, and /boot is a
+    partition of its own, so that a restore across a kernel update leaves a
+    kernel that finds no modules unless the hooks copy /boot. On ext4 and
+    xfs Timeshift runs in rsync mode and copies /boot along with the rest,
+    and ZFS takes snapshots of its own instead of Timeshift.
+    """
+    setting = next((s for s in all_settings if s.get('name') == TIMESHIFT_BOOT_SETTING), None)
+    if setting is None:
+        out_errors.append(f"❌ No setting is named {TIMESHIFT_BOOT_SETTING}, which ships the Timeshift hooks that copy "
+                          f"/boot into each btrfs snapshot and write it back at its restore.")
+        return
+    missing = [hook for hook in (TIMESHIFT_BACKUP_HOOK, TIMESHIFT_RESTORE_HOOK) if hook not in setting.get('files', [])]
+    if missing:
+        out_errors.append(f"❌ Setting '{TIMESHIFT_BOOT_SETTING}' does not ship {', '.join(missing)}.")
+    default = setting.get('default-value')
+    conjuncts = sorted(part.strip() for part in default[1:-1].split(" AND ")) if is_backtick_code(default) else None
+    if conjuncts != ["btrfs-filesystem", "configure-automatic-snapshots"]:
+        out_errors.append(f"❌ Setting '{TIMESHIFT_BOOT_SETTING}' has the default-value {default!r}; expected "
+                          f"`configure-automatic-snapshots AND btrfs-filesystem`, where Timeshift runs in btrfs "
+                          f"mode.")
+
+
+def check_timeshift_hook_names(all_settings, out_errors):
+    """Every file that a setting ships into a hook directory of Timeshift has a name that run-parts runs, right in that directory, and is executable.
+
+    Timeshift runs its hooks through run-parts, which silently passes over a
+    file whose name holds anything but letters, digits, underscores and
+    hyphens, such as the dot of ditana-boot.sh, as well as a file that is not
+    executable, and runs nothing in a directory below. Such
+    a hook would never run, and nothing would show it until a restore
+    across a kernel update left a system that does not start. The installer
+    copies a file with the mode it has in the repository.
+    """
+    for s in all_settings:
+        for target in s.get('files', []):
+            directory = next((d for d in TIMESHIFT_HOOK_DIRS if target.startswith(d)), None)
+            if directory is None:
+                continue
+            name = target[len(directory):]
+            if not RUN_PARTS_NAME_RE.fullmatch(name):
+                out_errors.append(f"❌ Setting '{s.get('name')}' ships {target}, which run-parts passes over: only "
+                                  f"letters, digits, underscores and hyphens make a name that it runs, right in "
+                                  f"{directory}.")
+            path = repo_path(target)
+            if os.path.isfile(path) and not os.stat(path).st_mode & stat.S_IXUSR:
+                out_errors.append(f"❌ Setting '{s.get('name')}' ships {target}, which is not executable, so that "
+                                  f"run-parts passes over it: chmod 0755 {path}.")
+
+
+def check_boot_copy(workdir, out_errors):
+    """After a btrfs snapshot, the backup hook copies /boot into it as "boot", beside @: every file with its content and mode, the symlinks and the empty lost+found, and nothing of the EFI system partition at /boot/efi.
+
+    The restore hook writes /boot back from this copy, so that whatever the
+    copy lacks would be missing from /boot after a restore. The EFI system
+    partition stays out: it may hold the bootloaders of other systems, and a
+    kernel update leaves it alone. Nothing else stays in the snapshot, the
+    copy under the name it is written to first least of all.
+    """
+    system = boot_system(workdir)
+    snapshot = snapshot_dir(system, RESTORED_SNAPSHOT)
+    run = boot_hook_run(TIMESHIFT_BACKUP_HOOK, system, snapshot, {})
+    if not expect_boot_run("backup hook, after a btrfs snapshot", run, out_errors):
+        return
+    if sorted(os.listdir(snapshot)) != ["@", "boot"]:
+        out_errors.append(f"❌ backup hook, after a btrfs snapshot: left {sorted(os.listdir(snapshot))!r} in the "
+                          f"snapshot; expected @ and the copy, boot.")
+        return
+    differing = tree_difference(tree_state(os.path.join(snapshot, "boot")), boot_tree(system["boot"]))
+    if differing:
+        out_errors.append(f"❌ backup hook, after a btrfs snapshot: the copy differs from /boot without the EFI "
+                          f"system partition in {differing!r}.")
+
+
+def check_boot_copy_rsync_mode(workdir, out_errors):
+    """The backup hook writes nothing for a snapshot without @, as Timeshift takes one in rsync mode, nor where no snapshot is named, and ends with 0.
+
+    In rsync mode, which Timeshift uses on ext4 and xfs, the snapshot holds
+    /boot along with the rest of the system, in localhost/.
+    """
+    system = boot_system(workdir)
+    rsync_snapshot = snapshot_dir(system, RESTORED_SNAPSHOT, rsync_mode=True)
+    for label, snapshot in (("an rsync snapshot", rsync_snapshot), ("TS_SNAPSHOT_PATH unset", None),
+                            ("TS_SNAPSHOT_PATH empty", "")):
+        state = tree_state(system["base"])
+        run = boot_hook_run(TIMESHIFT_BACKUP_HOOK, system, snapshot, {})
+        changed = [path for path in tree_difference(tree_state(system["base"]), state)
+                   if path.split("/")[0] not in ("bin", "scenario.json")]
+        if expect_boot_run(f"backup hook, {label}", run, out_errors) and changed:
+            out_errors.append(f"❌ backup hook, {label}: changed {changed!r}; expected it to do nothing.")
+
+
+def check_boot_copy_boot_in_root(workdir, out_errors):
+    """Where /boot is no mount point of its own, the backup hook writes nothing and ends with 0: the snapshot of @ holds /boot already."""
+    system = boot_system(workdir)
+    snapshot = snapshot_dir(system, RESTORED_SNAPSHOT)
+    run = boot_hook_run(TIMESHIFT_BACKUP_HOOK, system, snapshot, {}, mounts=())
+    if expect_boot_run("backup hook, /boot in @", run, out_errors) and os.listdir(snapshot) != ["@"]:
+        out_errors.append(f"❌ backup hook, /boot in @: left {sorted(os.listdir(snapshot))!r} in the snapshot; "
+                          f"expected @ alone.")
+
+
+def check_boot_copy_cut_short(workdir, out_errors):
+    """A copy that rsync cannot complete, as when the disk fills up halfway, leaves no copy in the snapshot under either name, and the backup hook ends with 1 and a line on stderr.
+
+    A partial copy taken for a whole one would have the restore write back a
+    /boot that lacks a kernel or an initramfs; where the copy is missing,
+    the restore leaves /boot as it is.
+    """
+    system = boot_system(workdir)
+    snapshot = snapshot_dir(system, RESTORED_SNAPSHOT)
+    run = boot_hook_run(TIMESHIFT_BACKUP_HOOK, system, snapshot, {}, fails_into=snapshot)
+    if expect_boot_run("backup hook, rsync failing", run, out_errors, status=1) and os.listdir(snapshot) != ["@"]:
+        out_errors.append(f"❌ backup hook, rsync failing: left {sorted(os.listdir(snapshot))!r} in the snapshot; "
+                          f"expected @ alone.")
+
+
+def check_boot_restore(workdir, out_errors):
+    """A restore writes /boot back as it was when the snapshot was taken, leaves the EFI system partition alone, and copies the /boot it overwrites into "Before restoring ...".
+
+    A kernel that came after the snapshot is gone, a file changed since is as
+    it was, also where its size and its time of modification are the same
+    as then, and a file removed since is back. The EFI system partition at
+    /boot/efi keeps what it holds: it may hold the bootloaders of other
+    systems. Timeshift runs no backup hooks for "Before restoring ...", so
+    the restore hook copies the /boot it overwrites there, as the backup
+    hook does, and undoing the restore brings back the kernel whose modules
+    are in that snapshot.
+    """
+    made = boot_restore_system(workdir, out_errors)
+    if made is None:
+        return
+    system, restored, before, subvolumes = made
+    overwritten = boot_tree(system["boot"])
+    efi = tree_state(os.path.join(system["boot"], "efi"))
+    run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes)
+    if not expect_boot_run("restore hook", run, out_errors):
+        return
+    differing = tree_difference(boot_tree(system["boot"]), tree_state(os.path.join(restored, "boot")))
+    if differing:
+        out_errors.append(f"❌ restore hook: /boot differs from what it was when the snapshot was taken in "
+                          f"{differing!r}.")
+    if tree_state(os.path.join(system["boot"], "efi")) != efi:
+        out_errors.append("❌ restore hook: changed the EFI system partition at /boot/efi.")
+    if sorted(os.listdir(before)) != ["@", "boot"]:
+        out_errors.append(f"❌ restore hook: \"Before restoring ...\" holds {sorted(os.listdir(before))!r}; expected "
+                          f"@ and the copy of the /boot that the restore overwrote.")
+    else:
+        differing = tree_difference(tree_state(os.path.join(before, "boot")), overwritten)
+        if differing:
+            out_errors.append(f"❌ restore hook: the copy in \"Before restoring ...\" differs from the /boot that the "
+                              f"restore overwrote, without the EFI system partition, in {differing!r}.")
+
+
+def check_boot_restore_without_copy(workdir, out_errors):
+    """A snapshot without a copy of /boot, as one taken before the hooks were installed, leaves /boot as it is, with 0 and a line saying so, and "Before restoring ..." gets its copy all the same.
+
+    What /boot held then is lost. Where the restored system finds no modules
+    for the kernel in /boot, the rescue system of the installation medium
+    repairs it from Ditana 0.9.5 on, while an older medium offers a restore
+    and a shell there. "Before restoring ..." holds the system whose kernel
+    is in /boot now, and its copy brings that kernel back when it is restored
+    in turn, whatever /boot holds by then.
+    """
+    made = boot_restore_system(workdir, out_errors, with_copy=False)
+    if made is None:
+        return
+    system, restored, before, subvolumes = made
+    current = tree_state(system["boot"])
+    run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes)
+    if not expect_boot_run("restore hook, snapshot without a copy", run, out_errors):
+        return
+    if tree_state(system["boot"]) != current:
+        out_errors.append(f"❌ restore hook, snapshot without a copy: changed /boot in "
+                          f"{tree_difference(tree_state(system['boot']), current)!r}; expected it to leave /boot as "
+                          f"it is.")
+    if not run["stdout"].strip():
+        out_errors.append("❌ restore hook, snapshot without a copy: said nothing about leaving /boot as it is.")
+    if tree_state(os.path.join(before, "boot")) != boot_tree(system["boot"]):
+        out_errors.append("❌ restore hook, snapshot without a copy: \"Before restoring ...\" did not get the /boot "
+                          "of the system it holds.")
+
+
+def check_boot_restore_keeps_earlier_copy(workdir, out_errors):
+    """Where "Before restoring ..." holds a copy of /boot already, the restore hook keeps that copy and writes /boot back all the same.
+
+    Timeshift reuses that snapshot for a second restore before the next
+    reboot: it deletes the @ that the first restore put in place, and the
+    system mounted at / stays in "Before restoring ...". /boot then holds
+    what the first restore wrote, which does not belong to that system,
+    whereas the copy from the first restore does.
+    """
+    made = boot_restore_system(workdir, out_errors)
+    if made is None:
+        return
+    system, restored, before, subvolumes = made
+    put_tree(os.path.join(before, "boot"), {"vmlinuz-linux-lts": "kernel 6.12.61, copied at the first restore\n"})
+    kept = tree_state(os.path.join(before, "boot"))
+    run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes)
+    if not expect_boot_run("restore hook, second restore before a reboot", run, out_errors):
+        return
+    if tree_state(os.path.join(before, "boot")) != kept:
+        out_errors.append("❌ restore hook, second restore before a reboot: replaced the copy of /boot in \"Before "
+                          "restoring ...\", which belongs to the system there, by what the first restore wrote.")
+    if boot_tree(system["boot"]) != tree_state(os.path.join(restored, "boot")):
+        out_errors.append("❌ restore hook, second restore before a reboot: did not write /boot back as it was when "
+                          "the snapshot was taken.")
+
+
+def check_boot_restore_undone(workdir, out_errors):
+    """Undoing a restore before the next reboot, by restoring "Before restoring ..." itself, writes /boot back from the copy that the first restore put there, and leaves that snapshot as it is.
+
+    Timeshift takes no new "Before restoring ..." then: it reuses the one
+    that holds the system mounted at /, deletes the @ that the first restore
+    put in place, and puts a snapshot of the @ of "Before restoring ..."
+    there. /boot still holds what the first restore wrote: left as it is,
+    the next boot would start that kernel with a @ that has no modules for
+    it, and end in emergency mode.
+    """
+    made = boot_restore_system(workdir, out_errors)
+    if made is None:
+        return
+    system, restored, before, subvolumes = made
+    own_boot = boot_tree(system["boot"])
+    run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes)
+    if not expect_boot_run("restore hook, the restore that is undone", run, out_errors):
+        return
+    kept = tree_state(before)
+    subvolumes[os.path.join(system["top"], "@")] = (NEXT_UUID, SYSTEM_UUID)
+    run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, before, subvolumes)
+    if not expect_boot_run("restore hook, restore undone before a reboot", run, out_errors):
+        return
+    differing = tree_difference(boot_tree(system["boot"]), own_boot)
+    if differing:
+        out_errors.append(f"❌ restore hook, restore undone before a reboot: /boot differs from what it was before the "
+                          f"restore in {differing!r}.")
+    differing = tree_difference(tree_state(before), kept)
+    if differing:
+        out_errors.append(f"❌ restore hook, restore undone before a reboot: changed \"Before restoring ...\" in "
+                          f"{differing!r}.")
+
+
+def check_boot_restore_other_system(workdir, out_errors):
+    """Where no snapshot holds the subvolume mounted at /, the restore hook leaves /boot and the snapshots as they are, with 0 and a line saying so.
+
+    Timeshift restores the snapshots of another system as well, as one on
+    another disk, and runs the restore hooks of the system that runs it,
+    whose /boot does not belong to the system restored: Timeshift moves the
+    @ of that other system into "Before restoring ...". The same holds where
+    / is on no btrfs at all.
+    """
+    for label in ("another system", "/ on no btrfs"):
+        made = boot_restore_system(workdir, out_errors)
+        if made is None:
+            return
+        system, restored, before, subvolumes = made
+        if label == "/ on no btrfs":
+            del subvolumes[system["root"]]
+        else:
+            subvolumes[os.path.join(before, "@")] = (OTHER_UUID, "-")
+        state = (tree_state(system["root"]), tree_state(system["top"]))
+        run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes)
+        if not expect_boot_run(f"restore hook, {label}", run, out_errors):
+            continue
+        if state != (tree_state(system["root"]), tree_state(system["top"])):
+            out_errors.append(f"❌ restore hook, {label}: changed /boot or a snapshot; expected it to leave both as "
+                              f"they are.")
+        if not run["stdout"].strip():
+            out_errors.append(f"❌ restore hook, {label}: said nothing about leaving /boot as it is.")
+
+
+def check_boot_restore_rsync_mode(workdir, out_errors):
+    """The restore hook does nothing and ends with 0 where Timeshift names no snapshot, as in rsync mode, for a snapshot without @, and where /boot is no mount point of its own.
+
+    In rsync mode Timeshift restores /boot along with the rest of the system
+    and runs the restore hooks without TS_SNAPSHOT_PATH; where /boot is in
+    @, the restored @ holds it.
+    """
+    made = boot_restore_system(workdir, out_errors)
+    if made is None:
+        return
+    system, restored, before, subvolumes = made
+    rsync_snapshot = snapshot_dir(system, RESTORED_SNAPSHOT, rsync_mode=True)
+    for label, snapshot, mounts in (("TS_SNAPSHOT_PATH unset", None, ("boot", "boot/efi")),
+                                    ("TS_SNAPSHOT_PATH empty", "", ("boot", "boot/efi")),
+                                    ("an rsync snapshot", rsync_snapshot, ("boot", "boot/efi")),
+                                    ("/boot in @", restored, ())):
+        state = (tree_state(system["root"]), tree_state(system["top"]))
+        run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, snapshot, subvolumes, mounts=mounts)
+        if expect_boot_run(f"restore hook, {label}", run, out_errors) and state != (tree_state(system["root"]),
+                                                                                  tree_state(system["top"])):
+            out_errors.append(f"❌ restore hook, {label}: changed /boot or a snapshot; expected it to do nothing.")
+
+
+def check_boot_restore_failed_subvolume(workdir, out_errors):
+    """Where the @ that starts next is no snapshot of the restored one, the restore hook leaves /boot as it is and ends with 1 and a line on stderr; "Before restoring ..." gets its copy all the same.
+
+    Timeshift goes on to its restore hooks also where it failed to put a
+    snapshot of the restored @ in place, as when it could not delete the @
+    of an earlier restore before the next reboot. /boot then belongs to the
+    @ that starts next, or to none.
+    """
+    for label, next_subvolume in (("no @ at the top level", None),
+                                  ("@ a snapshot of another one", (NEXT_UUID, OLDER_UUID))):
+        made = boot_restore_system(workdir, out_errors)
+        if made is None:
+            return
+        system, restored, before, subvolumes = made
+        if next_subvolume is None:
+            os.rmdir(os.path.join(system["top"], "@"))
+            del subvolumes[os.path.join(system["top"], "@")]
+        else:
+            subvolumes[os.path.join(system["top"], "@")] = next_subvolume
+        current = tree_state(system["boot"])
+        run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes)
+        if not expect_boot_run(f"restore hook, {label}", run, out_errors, status=1):
+            continue
+        if tree_state(system["boot"]) != current:
+            out_errors.append(f"❌ restore hook, {label}: changed /boot; expected it to leave /boot as it is.")
+        if tree_state(os.path.join(before, "boot")) != boot_tree(system["boot"]):
+            out_errors.append(f"❌ restore hook, {label}: \"Before restoring ...\" did not get the /boot of the "
+                              f"system it holds.")
+
+
+def check_boot_restore_copy_fails(workdir, out_errors):
+    """Where the copy into "Before restoring ..." fails, as on a full disk, the restore hook leaves /boot as it is and no copy there under either name, and ends with 1 and a line on stderr that names the snapshot to restore once more.
+
+    With /boot written back all the same, nothing would hold the /boot that
+    belongs to "Before restoring ..." any more, and undoing the restore
+    would leave its system with a kernel that finds no modules.
+    """
+    made = boot_restore_system(workdir, out_errors)
+    if made is None:
+        return
+    system, restored, before, subvolumes = made
+    current = tree_state(system["boot"])
+    run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes, fails_into=before)
+    if not expect_boot_run("restore hook, copy into \"Before restoring ...\" failing", run, out_errors, status=1):
+        return
+    if os.listdir(before) != ["@"]:
+        out_errors.append(f"❌ restore hook, copy into \"Before restoring ...\" failing: left "
+                          f"{sorted(os.listdir(before))!r} there; expected @ alone.")
+    if tree_state(system["boot"]) != current:
+        out_errors.append(f"❌ restore hook, copy into \"Before restoring ...\" failing: changed /boot in "
+                          f"{tree_difference(tree_state(system['boot']), current)!r}; expected it to leave /boot as "
+                          f"it is.")
+    if RESTORED_SNAPSHOT not in run["stderr"]:
+        out_errors.append(f"❌ restore hook, copy into \"Before restoring ...\" failing: did not name the snapshot to "
+                          f"restore once more, {RESTORED_SNAPSHOT}; it wrote {run['stderr']!r}.")
+
+
+def check_boot_restore_again_after_failed_copy(workdir, out_errors):
+    """Restoring the same snapshot again before the next reboot, once there is room for the copy that failed, puts the /boot of the system there into "Before restoring ..." and writes /boot back.
+
+    This is what the hook asks for where the copy fails. Timeshift reuses
+    "Before restoring ..." for the second restore, and the hook finds no
+    copy there. What it copies is right only because the first restore left
+    /boot as it was: had it written /boot back, "Before restoring ..." would
+    now receive the kernel of the restored snapshot, whose modules it does
+    not hold.
+    """
+    made = boot_restore_system(workdir, out_errors)
+    if made is None:
+        return
+    system, restored, before, subvolumes = made
+    own_boot = boot_tree(system["boot"])
+    run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes, fails_into=before)
+    if not expect_boot_run("restore hook, copy failing before the second restore", run, out_errors, status=1):
+        return
+    run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes)
+    if not expect_boot_run("restore hook, second restore after a failed copy", run, out_errors):
+        return
+    differing = tree_difference(tree_state(os.path.join(before, "boot")), own_boot)
+    if differing:
+        out_errors.append(f"❌ restore hook, second restore after a failed copy: the copy in \"Before restoring ...\" "
+                          f"differs from the /boot of the system there in {differing!r}.")
+    differing = tree_difference(boot_tree(system["boot"]), tree_state(os.path.join(restored, "boot")))
+    if differing:
+        out_errors.append(f"❌ restore hook, second restore after a failed copy: /boot differs from what it was when "
+                          f"the snapshot was taken in {differing!r}.")
+
+
+def check_boot_restore_undone_after_failed_copy(workdir, out_errors):
+    """Undoing a restore whose copy into "Before restoring ..." failed, instead of restoring the snapshot again, leaves /boot as it is, with 0 and a line saying so, also while the disk is still full.
+
+    /boot still belongs to the system in "Before restoring ...", so that
+    there is nothing to write back, and nothing to copy that could fail.
+    """
+    made = boot_restore_system(workdir, out_errors)
+    if made is None:
+        return
+    system, restored, before, subvolumes = made
+    current = tree_state(system["boot"])
+    run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes, fails_into=before)
+    if not expect_boot_run("restore hook, copy failing before the restore is undone", run, out_errors, status=1):
+        return
+    subvolumes[os.path.join(system["top"], "@")] = (NEXT_UUID, SYSTEM_UUID)
+    run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, before, subvolumes, fails_into=before)
+    if not expect_boot_run("restore hook, restore undone after a failed copy", run, out_errors):
+        return
+    if tree_state(system["boot"]) != current:
+        out_errors.append(f"❌ restore hook, restore undone after a failed copy: changed /boot in "
+                          f"{tree_difference(tree_state(system['boot']), current)!r}; expected it to leave /boot as "
+                          f"it is.")
+    if not run["stdout"].strip():
+        out_errors.append("❌ restore hook, restore undone after a failed copy: said nothing about leaving /boot as "
+                          "it is.")
+
+
+def check_boot_restore_write_fails(workdir, out_errors):
+    """Where /boot cannot be written back, the restore hook ends with 1 and a line on stderr."""
+    made = boot_restore_system(workdir, out_errors)
+    if made is None:
+        return
+    system, restored, before, subvolumes = made
+    run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes, fails_into=system["boot"])
+    expect_boot_run("restore hook, rsync failing on /boot", run, out_errors, status=1)
+
+
+def check_timeshift_boot_hooks(out_errors):
+    if not shutil.which("rsync"):
+        skip("rsync", "No rsync here: skipping the checks of the Timeshift hooks for /boot.", out_errors)
+        return
+    with tempfile.TemporaryDirectory() as workdir:
+        check_boot_copy(workdir, out_errors)
+        check_boot_copy_rsync_mode(workdir, out_errors)
+        check_boot_copy_boot_in_root(workdir, out_errors)
+        check_boot_copy_cut_short(workdir, out_errors)
+        check_boot_restore(workdir, out_errors)
+        check_boot_restore_without_copy(workdir, out_errors)
+        check_boot_restore_keeps_earlier_copy(workdir, out_errors)
+        check_boot_restore_undone(workdir, out_errors)
+        check_boot_restore_other_system(workdir, out_errors)
+        check_boot_restore_rsync_mode(workdir, out_errors)
+        check_boot_restore_failed_subvolume(workdir, out_errors)
+        check_boot_restore_copy_fails(workdir, out_errors)
+        check_boot_restore_again_after_failed_copy(workdir, out_errors)
+        check_boot_restore_undone_after_failed_copy(workdir, out_errors)
+        check_boot_restore_write_fails(workdir, out_errors)
+
+
+print("🔍 Checking the Timeshift hooks that copy /boot into each btrfs snapshot and write it back at its restore...")
+boot_hook_errors = []
+check_timeshift_boot_setting(settings, boot_hook_errors)
+check_timeshift_hook_names(settings, boot_hook_errors)
+check_timeshift_boot_hooks(boot_hook_errors)
+for line in boot_hook_errors:
+    print(line)
+if boot_hook_errors:
+    errors = True
+
+# ---------------------------------------------------------------------------
 
 print("🔍 Checking for unreferenced files in 'folders/'...")
 all_files_in_folders = set()

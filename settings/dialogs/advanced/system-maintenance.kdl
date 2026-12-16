@@ -24,6 +24,18 @@ In the Ditana Rescue-System, all snapshots are automatically listed for easy man
     arch-packages "timeshift" \
                   "timeshift-autosnap"
   }
+- name="configure-automatic-snapshots-btrfs-boot" \
+  default-value="`configure-automatic-snapshots AND btrfs-filesystem`" {
+    // In btrfs mode Timeshift snapshots the subvolume @ alone, and /boot is a
+    // partition of its own. A restore across a kernel update would bring back
+    // the modules of the old kernel and leave the new kernel in /boot, which
+    // then finds no modules. These hooks copy /boot into each snapshot and
+    // write it back at its restore; the comments in the hooks say how. In
+    // rsync mode, on ext4 and xfs, Timeshift copies /boot along with the rest.
+    arch-packages ""
+    files "/etc/timeshift/backup-hooks.d/ditana-boot" \
+          "/etc/timeshift/restore-hooks.d/ditana-boot"
+  }
 - name="install-logrotate" \
   dialog-name="System Maintenance Tools" \
   short-description="Install and enable logrotate" \
