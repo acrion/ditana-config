@@ -21,10 +21,11 @@ jobs:
     steps:
       # git precedes the checkout, which would otherwise fetch the sources
       # without .git. The checks of the Timeshift hooks for /boot run the real
-      # rsync, which the hooks copy with; without it they would skip, and in CI
-      # a skip constitutes an error.
+      # rsync, which the hooks copy with, and the tests of row-order.py speak
+      # D-Bus through python-jeepney, as the helper does; without them they
+      # would skip, and in CI a skip constitutes an error.
       - name: Install the tools
-        run: pacman -Syu --noconfirm git rust kdlfmt shellcheck pre-commit rsync
+        run: pacman -Syu --noconfirm git rust kdlfmt shellcheck pre-commit rsync python-jeepney
 
       # The routing check starts the genuine xdg-desktop-portal using the
       # portals and the *-portals.conf files from niri, COSMIC, XFCE, and
@@ -33,7 +34,7 @@ jobs:
       # without the check. niri comes from extra, so the check reads the
       # niri-portals.conf from extra and not that of niri-git, which Ditana
       # installs: a change in niri-git becomes visible only once it arrives in
-      # extra.
+      # extra. The same niri validates the niri configuration of the skel.
       - name: Install the portal packages
         run: pacman -S --noconfirm xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk xdg-desktop-portal-cosmic xdg-desktop-portal-wlr gnome-keyring niri xfce4-session wayfire
 

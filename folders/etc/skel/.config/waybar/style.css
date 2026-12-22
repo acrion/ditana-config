@@ -183,7 +183,12 @@ button:hover {
   background: linear-gradient(to bottom, #5294e2, #3b7ac4);
 }
 
-#taskbar button {
+/*
+ * The taskbar is wlr/taskbar under Wayfire and niri_window_buttons under niri,
+ * which has no id to select its buttons by and calls the active one focused.
+ */
+#taskbar button,
+.niri-window-buttons > button {
   background: transparent;
   border: none;
   border-radius: 6px;
@@ -192,12 +197,14 @@ button:hover {
   transition: all 0.2s ease;
 }
 
-#taskbar button:hover {
+#taskbar button:hover,
+.niri-window-buttons > button:hover {
   background: rgba(255, 255, 255, 0.1);
   box-shadow: inset 0 -3px #5294e2;
 }
 
-#taskbar button.active {
+#taskbar button.active,
+.niri-window-buttons > button.focused {
   background: rgba(82, 148, 226, 0.3);
   border-bottom: 3px solid #5294e2;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
@@ -205,6 +212,22 @@ button:hover {
 
 #taskbar button.minimized {
   opacity: 0.5;
+}
+
+/*
+ * Under niri, the taskbar keeps room for four window buttons, and lies over
+ * the launchers where the bar is too narrow for all of it: set to
+ * fill_available_width, niri_window_buttons gives way to everything else and
+ * would show no button at all there. With fewer windows, the rest of that
+ * room stays empty, and the launchers it lies over take no click there. A
+ * button is as wide as its icon, with the padding and the margin of
+ * .niri-window-buttons > button above, and the module takes one pixel more
+ * than its buttons; waybar-display-scale sets the icons in niri.jsonc and
+ * this min-width along with them. wlr/taskbar under Wayfire does not
+ * scroll, so the rule does not apply there.
+ */
+.modules-center scrolledwindow {
+  min-width: 241px;
 }
 
 #custom-file-manager,

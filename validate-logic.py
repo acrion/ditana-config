@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import ast
+import concurrent.futures
 import configparser
 import contextlib
 import ctypes
@@ -1142,6 +1143,9 @@ if host_name_errors:
 # ---------------------------------------------------------------------------
 
 WAYBAR_CONFIG = '/etc/skel/.config/waybar/config.jsonc'
+# The configuration for niri, which includes the one above.
+WAYBAR_NIRI_CONFIG = '/etc/skel/.config/waybar/niri.jsonc'
+WAYBAR_STYLE = '/etc/skel/.config/waybar/style.css'
 LAUNCH = '/usr/lib/ditana/launch'
 OPEN_DISKS = '/usr/lib/ditana/open-disks'
 WAYBAR_DISPLAY_SCALE = '/usr/lib/ditana/waybar-display-scale'
@@ -1219,6 +1223,172 @@ def installed_waybar_config(all_settings, workdir):
             raise RuntimeError(f"early-chroot-script of '{s.get('name')}' failed on {WAYBAR_CONFIG}: {res.stderr.strip()}")
     with open(target) as f:
         return jsonc_loads(f.read())
+
+
+TASKBAR = 'wlr/taskbar'
+WINDOW_BUTTONS = 'cffi/niri_window_buttons'
+WINDOW_BUTTONS_PACKAGE = 'niri_window_buttons'
+# The setting that ships niri.jsonc and installs the module behind its
+# taskbar, and the settings it follows.
+WAYBAR_NIRI_SETTING = 'install-waybar-niri'
+WAYBAR_NIRI_CONDITIONS = ['install-niri', 'install-waybar']
+
+# What the window buttons have to be set to. The rest of their options is a
+# matter of taste, or of size (see waybar-display-scale).
+WINDOW_BUTTONS_OPTIONS = {
+    'module_path': '/usr/lib/waybar/libniri_window_buttons.so',
+    'only_current_workspace': True,
+    'show_window_titles': False,
+    'click_actions': {
+        'left_click_unfocused': 'focus-window',
+        'left_click_focused': 'focus-window',
+        'double_click': 'none',
+        'middle_click_unfocused': 'close-window',
+        'middle_click_focused': 'close-window',
+        'scroll_up': 'none',
+        'scroll_down': 'none',
+    },
+}
+
+
+def merged_waybar_config(config, included):
+    """CONFIG as waybar completes it with INCLUDED, the configuration that it includes.
+
+    An option that both set keeps the value it has in CONFIG; only where both
+    values are objects are they merged in turn, the same way
+    (Config::mergeConfig in src/config.cpp of waybar 0.16).
+    """
+    merged = dict(config)
+    for key, value in included.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = merged_waybar_config(merged[key], value)
+        else:
+            merged.setdefault(key, value)
+    return merged
+
+
+def check_niri_waybar_config(all_settings, bar_config, out_errors):
+    """Under niri the bar is that of config.jsonc, with the windows of the active workspace alone in place of wlr/taskbar.
+
+    wlr/taskbar shows the windows of every workspace, since the protocol it
+    uses tells nothing of workspaces. niri.jsonc sets nothing but the modules
+    in the center and the options of the one it puts there, and includes
+    config.jsonc for everything else, so that a change of config.jsonc
+    reaches both bars: where both files set an option, waybar takes the one
+    of niri.jsonc, which would then go on overruling config.jsonc unnoticed.
+    The path of the include begins with "~/", since waybar looks for a bare
+    file name in the directory it was started in first. A click does no more
+    than the options say: without them, the module maximizes the column on a
+    left click on the focused window, and the window on a double click.
+
+    config.jsonc remains the configuration for Wayfire, which has no use for
+    a module that asks niri for its windows. BAR_CONFIG is config.jsonc as
+    installed, with whatever other settings add to it.
+
+    niri.jsonc and the package of the module come with a setting of their
+    own, which follows install-waybar and install-niri. The package depends
+    on waybar: installed along with niri alone, it brought waybar to a
+    system whose answer file left waybar out, and niri showed a bar with
+    nothing but the window buttons, since config.jsonc and style.css come
+    with install-waybar.
+    """
+    with open(repo_path(WAYBAR_NIRI_CONFIG)) as f:
+        niri_config = jsonc_loads(f.read())
+    include = '~' + WAYBAR_CONFIG.removeprefix('/etc/skel')
+    if niri_config.get('include') != include:
+        out_errors.append(f"❌ {WAYBAR_NIRI_CONFIG} includes {niri_config.get('include')!r}, expected {include!r}.")
+
+    center = bar_config.get('modules-center', [])
+    if center.count(TASKBAR) != 1 or WINDOW_BUTTONS in json.dumps(bar_config):
+        out_errors.append(f"❌ {WAYBAR_CONFIG}, the configuration for Wayfire, has {center!r} in the center; expected "
+                          f"{TASKBAR} there once, and {WINDOW_BUTTONS} nowhere in the file.")
+    expected = dict(bar_config, include=niri_config.get('include'))
+    expected['modules-center'] = [WINDOW_BUTTONS if module == TASKBAR else module for module in center]
+    merged = merged_waybar_config(niri_config, bar_config)
+    buttons = merged.pop(WINDOW_BUTTONS, {})
+    for key in sorted(set(merged) | set(expected)):
+        if merged.get(key) != expected.get(key):
+            out_errors.append(f"❌ Under niri, waybar has {key!r} set to {merged.get(key)!r}, expected "
+                              f"{expected.get(key)!r}: {WAYBAR_NIRI_CONFIG} may differ from {WAYBAR_CONFIG} only in "
+                              f"the taskbar.")
+    for option, value in WINDOW_BUTTONS_OPTIONS.items():
+        if buttons.get(option) != value:
+            out_errors.append(f"❌ {WAYBAR_NIRI_CONFIG} sets {option!r} of {WINDOW_BUTTONS} to "
+                              f"{buttons.get(option)!r}, expected {value!r}.")
+
+    owners = [s.get('name') for s in all_settings if WAYBAR_NIRI_CONFIG in s.get('files', [])]
+    installers = [s.get('name') for s in all_settings if WINDOW_BUTTONS_PACKAGE in s.get('arch-packages', [])]
+    for what, names in ((f"{WAYBAR_NIRI_CONFIG} is shipped", owners), (f"{WINDOW_BUTTONS_PACKAGE} is installed", installers)):
+        if names != [WAYBAR_NIRI_SETTING]:
+            out_errors.append(f"❌ {what} by {names!r}, expected {WAYBAR_NIRI_SETTING} alone.")
+    default = next((s for s in all_settings if s.get('name') == WAYBAR_NIRI_SETTING), {}).get('default-value')
+    conjuncts = sorted(part.strip() for part in default[1:-1].split(" AND ")) if is_backtick_code(default) else None
+    if conjuncts != WAYBAR_NIRI_CONDITIONS:
+        out_errors.append(f"❌ Setting '{WAYBAR_NIRI_SETTING}' has the default-value {default!r}, expected "
+                          f"{' AND '.join(WAYBAR_NIRI_CONDITIONS)}: {WINDOW_BUTTONS_PACKAGE} depends on waybar, which "
+                          f"an answer file may leave out.")
+
+
+# The window buttons that the taskbar under niri always has room for, and
+# the pixels that niri_window_buttons 0.4.9 takes in addition to its
+# buttons, however many there are.
+WINDOW_BUTTONS_SHOWN = 4
+WINDOW_BUTTONS_EXTRA = 1
+
+
+def css_rule(css, selector):
+    """The declarations of the first rule in CSS whose list of selectors holds SELECTOR, comments left out: a dict of property and value, or None."""
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    for selectors, body in re.findall(r"([^{}]+)\{([^}]*)\}", css):
+        if selector in (part.strip() for part in selectors.split(",")):
+            declarations = (declaration.partition(":") for declaration in body.split(";"))
+            return {name.strip(): value.strip() for name, _, value in declarations if value.strip()}
+    return None
+
+
+def css_across(value):
+    """What a padding or a margin such as "4px" or "0 2px" adds to a width, left and right, in px; ValueError for a length that is not in px."""
+    sizes = []
+    for part in value.split():
+        if part != "0" and not part.endswith("px"):
+            raise ValueError(f"{part} is no length in px")
+        sizes.append(int(part.removesuffix("px")))
+    right = sizes[1] if len(sizes) > 1 else sizes[0]
+    return right + (sizes[3] if len(sizes) == 4 else right)
+
+
+def check_window_buttons_room(out_errors):
+    """The room that style.css keeps for the taskbar under niri holds four window buttons, as the skel sizes them.
+
+    niri_window_buttons, set to fill_available_width, gives way to everything
+    else in the bar. With Ditana's launchers on its left, it showed no
+    window at all on a laptop 1366 pixels wide, and from the third window on
+    next to nothing at 1920 pixels. A button is as wide as its icon, the
+    icon_size of niri.jsonc, with the padding and the margin of its rule in
+    style.css, so the room changes along with them. The module takes one
+    pixel more than its buttons: without it, four windows overflowed the
+    room, and the module showed its scroll arrows, which widened the taskbar
+    beyond the room, so that GTK put it behind the modules on the right of a
+    crowded bar. waybar-display-scale keeps the room in step with the icons
+    (see check_display_scale_sizes).
+    """
+    with open(repo_path(WAYBAR_STYLE)) as f:
+        style = f.read()
+    with open(repo_path(WAYBAR_NIRI_CONFIG)) as f:
+        icon = jsonc_loads(f.read()).get(WINDOW_BUTTONS, {}).get("icon_size")
+    button = css_rule(style, ".niri-window-buttons > button") or {}
+    room = (css_rule(style, ".modules-center scrolledwindow") or {}).get("min-width")
+    try:
+        frame = css_across(button.get("padding", "0")) + css_across(button.get("margin", "0"))
+        want = WINDOW_BUTTONS_SHOWN * (icon + frame) + WINDOW_BUTTONS_EXTRA
+    except (TypeError, ValueError):
+        out_errors.append(f"❌ The width of a window button under niri cannot be told from the icon_size {icon!r} in "
+                          f"{WAYBAR_NIRI_CONFIG} and the padding and margin {button!r} in {WAYBAR_STYLE}.")
+        return
+    if room != f"{want}px":
+        out_errors.append(f"❌ {WAYBAR_STYLE} keeps {room!r} for the window buttons under niri "
+                          f"(.modules-center scrolledwindow), expected {want}px, the room for "
+                          f"{WINDOW_BUTTONS_SHOWN} of them.")
 
 
 def waybar_user_commands(bar_config):
@@ -1633,11 +1803,30 @@ def check_thunar_actions(all_settings, out_errors):
                               f"which '{owner['name']}' does not ship.")
 
 
-def restart_waybar_calls(uwsm_session):
-    """Runs restart_waybar from waybar-display-scale against stubs that record each call.
+# The arguments of a process that stands in for a running waybar. The process
+# is Python, which takes -c as well, with code where waybar takes a file.
+WAYBAR_STAND_IN_ARGS = ["-c", "import time; time.sleep(300)"]
+
+
+@contextlib.contextmanager
+def waybar_stand_in():
+    """A process whose command line reads "waybar" and WAYBAR_STAND_IN_ARGS; gives its pid."""
+    process = subprocess.Popen(["waybar"] + WAYBAR_STAND_IN_ARGS, executable=sys.executable, stdin=subprocess.DEVNULL)
+    try:
+        yield process.pid
+    finally:
+        process.kill()
+        process.wait()
+
+
+def restart_waybar_calls(uwsm_session, waybar_pid):
+    """Runs restart_waybar from waybar-display-scale against stubs that record each call, its arguments separated by "|".
 
     The script's own LAUNCH assignment comes along, with DITANA_LAUNCH_BIN
     unset, so that the stub answers only to the default path of launch.
+    pgrep finds the process WAYBAR_PID until pkill has been called. Unless it
+    is asked for the processes of this user alone, it finds one with another
+    command line first, as it would the waybar of another user.
     """
     with open(repo_path(WAYBAR_DISPLAY_SCALE)) as f:
         script = f.read()
@@ -1647,17 +1836,20 @@ def restart_waybar_calls(uwsm_session):
         return None
     stubs = """
 calls=()
-record() { calls+=("$*"); }
+record() { local IFS='|'; calls+=("$*"); }
 log() { :; }
 systemctl() { return 1; }
 running=1
-pgrep() { (( running )); }
+pgrep() { if [[ " $* " != *" -u $EUID "* ]]; then echo OTHER_PID; else (( running )) && echo WAYBAR_PID; fi; }
 pkill() { record pkill "$@"; running=0; }
 sleep() { :; }
 setsid() { record setsid "$@"; }
 uwsm() { if [[ $1 == check ]]; then return UWSM_CHECK; fi; record uwsm "$@"; }
 /usr/lib/ditana/launch() { record launch "$@"; }
-""".replace("UWSM_CHECK", "0" if uwsm_session else "1")
+"""
+    for name, value in (("UWSM_CHECK", "0" if uwsm_session else "1"), ("WAYBAR_PID", str(waybar_pid)),
+                        ("OTHER_PID", str(os.getpid()))):
+        stubs = stubs.replace(name, value)
     env = {k: v for k, v in os.environ.items() if k != "DITANA_LAUNCH_BIN"}
     res = subprocess.run(["bash", "-c", stubs + launch.group(0) + "\n" + match.group(0)
                           + '\nrestart_waybar\nprintf "%s\\n" "${calls[@]}"'],
@@ -1674,19 +1866,30 @@ def check_display_scale_respawn(out_errors):
     "waybar-display-", so systemd stopped the service and killed the whole cgroup
     with it. With a uwsm session, `uwsm app -t service` already gave waybar a unit
     of its own.
+
+    waybar comes back with the arguments it was running with, each as it was,
+    blanks included. niri starts it with -c on niri.jsonc; started again
+    without it, it would show config.jsonc, whose taskbar lists the windows of
+    every workspace, from the first change of a display until the next login.
+    The arguments are those of this user's waybar: another user who is logged
+    in as well may run one, whose -c names a file in the other home directory.
+    Where the process is gone by the time the script looks at its command line,
+    a plain waybar is what is left to start.
     """
-    expectations = {
-        False: ["pkill -x waybar", "launch waybar"],
-        True: ["pkill -x waybar", "uwsm app -t service -- waybar"],
-    }
-    for uwsm_session, expected in expectations.items():
-        calls = restart_waybar_calls(uwsm_session)
-        if calls is None:
-            out_errors.append(f"❌ {WAYBAR_DISPLAY_SCALE} has no restart_waybar() or no LAUNCH= to check.")
-            return
-        if calls != expected:
-            out_errors.append(f"❌ {WAYBAR_DISPLAY_SCALE} restarts waybar ({'with' if uwsm_session else 'without'} "
-                              f"a uwsm session) by {calls!r}, expected {expected!r}.")
+    starts = {False: ["launch"], True: ["uwsm", "app", "-t", "service", "--"]}
+    with waybar_stand_in() as pid:
+        cases = [(uwsm_session, pid, WAYBAR_STAND_IN_ARGS) for uwsm_session in starts]
+        # No pid is as high as this one (PID_MAX_LIMIT in the kernel).
+        cases += [(uwsm_session, 1 << 22, []) for uwsm_session in starts]
+        for uwsm_session, waybar_pid, args in cases:
+            calls = restart_waybar_calls(uwsm_session, waybar_pid)
+            if calls is None:
+                out_errors.append(f"❌ {WAYBAR_DISPLAY_SCALE} has no restart_waybar() or no LAUNCH= to check.")
+                return
+            expected = ["pkill|-x|waybar", "|".join(starts[uwsm_session] + ["waybar"] + args)]
+            if calls != expected:
+                out_errors.append(f"❌ {WAYBAR_DISPLAY_SCALE} restarts waybar ({'with' if uwsm_session else 'without'} "
+                                  f"a uwsm session, waybar running with {args!r}) by {calls!r}, expected {expected!r}.")
 
 
 def check_display_scale_restarts(out_errors):
@@ -1718,6 +1921,8 @@ with tempfile.TemporaryDirectory() as workdir:
             check_waybar_module_programs(bar_config, set(waybar_setting['files']), waybar_errors)
             check_disk_opens_what_it_shows(bar_config, waybar_errors)
             check_io_pressure_label_width(bar_config, waybar_errors)
+            check_niri_waybar_config(settings, bar_config, waybar_errors)
+            check_window_buttons_room(waybar_errors)
 
     no_user_manager = os.path.join(workdir, "no-user-manager")
     os.mkdir(no_user_manager)
@@ -3504,13 +3709,12 @@ if niri_errors:
 # the machine where it is being run.
 # ---------------------------------------------------------------------------
 
-WAYBAR_STYLE = '/etc/skel/.config/waybar/style.css'
-
 DISPLAY_SCALE_STUBS = {
     "systemctl": '#!/bin/sh\nprintf "systemctl %s\\n" "$*" >> "$STUB_LOG"\n'
                  'case "$*" in *is-active*) exit 3 ;; esac\n',
     "pgrep": '#!/bin/sh\nprintf "pgrep %s\\n" "$*" >> "$STUB_LOG"\n'
-             '[ -n "$STUB_WAYBAR_RUNNING" ] && [ ! -e "$STUB_LOG.killed" ] && exit 0\nexit 1\n',
+             '[ -n "$STUB_WAYBAR_RUNNING" ] && [ ! -e "$STUB_LOG.killed" ] || exit 1\n'
+             'echo "$STUB_WAYBAR_RUNNING"\n',
     "pkill": '#!/bin/sh\nprintf "pkill %s\\n" "$*" >> "$STUB_LOG"\n'
              '[ -n "$STUB_WAYBAR_RUNNING" ] || exit 1\n: > "$STUB_LOG.killed"\n',
     "uwsm": '#!/bin/sh\nprintf "uwsm %s\\n" "$*" >> "$STUB_LOG"\nexit 1\n',
@@ -3522,19 +3726,22 @@ DISPLAY_SCALE_TIMEOUT = 10
 DISPLAY_INFO_DIRECTORY = object()
 
 
-def display_scale_home(workdir, display_info, style=None):
+def display_scale_home(workdir, display_info, style=None, niri=True):
     """Prepares one run of waybar-display-scale below WORKDIR and returns its directory.
 
-    The directory holds config/waybar with a copy of the skel config.jsonc and
-    of the skel style.css (or STYLE in its place), a display-info file holding
-    DISPLAY_INFO (no file if it is None, a directory if it is
-    DISPLAY_INFO_DIRECTORY), bin with the stubs and links to the tools the
-    script needs, and the stub of launch, which is not in bin.
+    The directory holds config/waybar with a copy of the skel config.jsonc, of
+    the skel niri.jsonc if NIRI is set, and of the skel style.css (or STYLE in
+    its place), a display-info file holding DISPLAY_INFO (no file if it is
+    None, a directory if it is DISPLAY_INFO_DIRECTORY), bin with the stubs and
+    links to the tools the script needs, and the stub of launch, which is not
+    in bin.
     """
     root = tempfile.mkdtemp(dir=workdir)
     waybar = os.path.join(root, "config", "waybar")
     os.makedirs(waybar)
     shutil.copy(repo_path(WAYBAR_CONFIG), waybar)
+    if niri:
+        shutil.copy(repo_path(WAYBAR_NIRI_CONFIG), waybar)
     if style is None:
         shutil.copy(repo_path(WAYBAR_STYLE), waybar)
     else:
@@ -3555,7 +3762,7 @@ def display_scale_home(workdir, display_info, style=None):
     return root
 
 
-def display_scale_run(root, args=("--once",), waybar_running=False):
+def display_scale_run(root, args=("--once",), waybar_running=None):
     """Runs waybar-display-scale on the files below ROOT.
 
     The environment is built from scratch: PATH holds the stubs and the tools
@@ -3563,9 +3770,10 @@ def display_scale_run(root, args=("--once",), waybar_running=False):
     DITANA_DISPLAY_INFO and DITANA_LAUNCH_BIN, whose stub is not on PATH;
     neither XDG_RUNTIME_DIR nor a D-Bus address is passed on. systemctl finds
     no active unit and pgrep no waybar, so a restart attempt ends after these
-    questions and never reaches pkill, uwsm or launch. WAYBAR_RUNNING stands
-    for a waybar started by hand: pgrep then finds it until the pkill stub has
-    been called, uwsm reports no session, and the restart goes on to launch.
+    questions and never reaches pkill, uwsm or launch. WAYBAR_RUNNING is the
+    pid of a process that stands in for a waybar started by hand or by niri:
+    pgrep then finds it until the pkill stub has been called, uwsm reports no
+    session, and the restart goes on to launch.
     Even the real launch could start nothing here: it is a
     "#!/usr/bin/env bash" script, and bash is not on this PATH. The
     inotifywait stub watches nothing and ends at once, which ends the loop
@@ -3588,8 +3796,8 @@ def display_scale_run(root, args=("--once",), waybar_running=False):
         "DITANA_LAUNCH_BIN": os.path.join(root, "launch"),
         "STUB_LOG": calls,
     }
-    if waybar_running:
-        env["STUB_WAYBAR_RUNNING"] = "1"
+    if waybar_running is not None:
+        env["STUB_WAYBAR_RUNNING"] = str(waybar_running)
     try:
         res = subprocess.run([repo_path(WAYBAR_DISPLAY_SCALE)] + list(args), env=env,
                              capture_output=True, text=True, timeout=DISPLAY_SCALE_TIMEOUT)
@@ -3599,38 +3807,57 @@ def display_scale_run(root, args=("--once",), waybar_running=False):
 
 
 def display_scale_files(root):
-    """The content of config.jsonc and style.css below ROOT."""
+    """The content of config.jsonc, style.css and niri.jsonc below ROOT, None for one that is not there."""
     contents = []
-    for name in ("config.jsonc", "style.css"):
-        with open(os.path.join(root, "config", "waybar", name)) as f:
-            contents.append(f.read())
+    for name in ("config.jsonc", "style.css", "niri.jsonc"):
+        path = os.path.join(root, "config", "waybar", name)
+        if os.path.exists(path):
+            with open(path) as f:
+                contents.append(f.read())
+        else:
+            contents.append(None)
     return tuple(contents)
+
+
+# The rule of style.css that keeps room for the window buttons under niri.
+TASKBAR_ROOM_RE = re.compile(r"^\.modules-center\s+scrolledwindow\s*\{([^}]*)\}", re.M)
 
 
 def display_scale_sizes(root):
     """The sizes the waybar files below ROOT carry, as far as waybar-display-scale may change them.
 
-    The font size is the one of the first "* {" rule, comments left out.
+    The font size is the one of the first "* {" rule, and the room for the
+    window buttons under niri the min-width of the first
+    ".modules-center scrolledwindow {" rule, comments left out. The
+    min-widths of the other rules are those of the launchers.
     """
-    config, style = display_scale_files(root)
+    config, style, niri = display_scale_files(root)
     bar = jsonc_loads(config)
-    font = re.search(r"^\*\s*\{[^}]*?font-size:\s*(\d+)px", re.sub(r"/\*.*?\*/", "", style, flags=re.S), re.M)
+    buttons = jsonc_loads(niri).get(WINDOW_BUTTONS, {}) if niri else {}
+    css = re.sub(r"/\*.*?\*/", "", style, flags=re.S)
+    font = re.search(r"^\*\s*\{[^}]*?font-size:\s*(\d+)px", css, re.M)
+    room = TASKBAR_ROOM_RE.search(css)
     return {
         "height": bar.get("height"),
         "taskbar icon-size": bar.get("wlr/taskbar", {}).get("icon-size"),
-        "background-size": set(re.findall(r"background-size: (\d+px \d+px)", style)),
-        "min-width": set(re.findall(r"min-width: (\d+px)", style)),
+        "background-size": set(re.findall(r"background-size: (\d+px \d+px)", css)),
+        "min-width": set(re.findall(r"min-width: (\d+px)", TASKBAR_ROOM_RE.sub("", css))),
         "font-size of * {": int(font.group(1)) if font else None,
+        "icon_size under niri": buttons.get("icon_size"),
+        "room for the window buttons under niri": re.findall(r"min-width: (\d+px)", room.group(1)) if room else None,
     }
 
 
-def expected_display_scale_sizes(height, icon_size, bg_size, min_width, font_size):
+def expected_display_scale_sizes(height, icon_size, bg_size, min_width, font_size, button_icon, room):
+    """The sizes that display_scale_sizes() reads. room is that for four window buttons, each as wide as its icon and 12 px of padding and margin, and the pixel the module takes in addition."""
     return {
         "height": height,
         "taskbar icon-size": icon_size,
         "background-size": {f"{bg_size}px {bg_size}px"},
         "min-width": {f"{min_width}px"},
         "font-size of * {": font_size,
+        "icon_size under niri": button_icon,
+        "room for the window buttons under niri": [f"{room}px"],
     }
 
 
@@ -3659,12 +3886,22 @@ def check_display_scale_sizes(workdir, out_errors):
     that must not count. A 24-inch 1080p monitor is wide enough for its smaller
     bar, and a 1366x768 panel at 100 DPI would need less than three quarters
     and gets the floor. Every size is rounded half up.
+
+    The window buttons in niri.jsonc follow the height of the bar like
+    everything else. Left at 48 px, the size for a bar of 64 px, their icons
+    would make the bar of the laptop higher than the 48 px it is meant to
+    have, since a button needs room for its padding and its border as well.
+    The room that style.css keeps for four of them follows their icons; it
+    would hold fewer of them, or more, where a font size or the width of a
+    launcher set it, since the icons of the buttons grow with the DPI and
+    the font does not.
     """
     cases = [
-        ("akino", "DP-1 140.68 5120 2160\nHDMI-A-1 105.51 1920 1080\n", (64, 64, 56, 64, 18)),
-        ("the Dell laptop", "eDP-1 128.34 1920 1080\n", (48, 48, 42, 48, 15)),
-        ("a 24-inch 1080p monitor", "HDMI-A-1 92 1920 1080\n", (44, 44, 39, 44, 18)),
-        ("a 1366x768 panel", "eDP-1 100 1366 768\n", (36, 36, 31, 36, 14)),
+        ("akino", "DP-1 140.68 5120 2160\nHDMI-A-1 105.51 1920 1080\n", (64, 64, 56, 64, 18, 48, 241)),
+        ("the Dell laptop", "eDP-1 128.34 1920 1080\n", (48, 48, 42, 48, 15, 36, 193)),
+        ("a 24-inch 1080p monitor", "HDMI-A-1 92 1920 1080\n", (44, 44, 39, 44, 18, 33, 181)),
+        ("a 1366x768 panel", "eDP-1 100 1366 768\n", (36, 36, 31, 36, 14, 27, 157)),
+        ("a laptop 1920x1200 at 162 DPI", "eDP-1 162 1920 1200\n", (54, 54, 48, 54, 14, 41, 213)),
     ]
     for label, display_info, sizes in cases:
         root = display_scale_home(workdir, display_info)
@@ -3675,6 +3912,50 @@ def check_display_scale_sizes(workdir, out_errors):
             if got[key] != want:
                 out_errors.append(f"❌ waybar-display-scale on {label} ({display_info.splitlines()[0]}) "
                                   f"set {key} to {got[key]!r}, expected {want!r}.")
+
+
+def check_display_scale_without_niri(workdir, out_errors):
+    """Without niri there is no niri.jsonc: the other two files get their sizes, and none is put in its place.
+
+    waybar is installed for Wayfire alone as well, and only install-niri ships
+    niri.jsonc.
+    """
+    root = display_scale_home(workdir, "eDP-1 128.34 1920 1080\n", niri=False)
+    if not display_scale_ran("without niri.jsonc", display_scale_run(root), out_errors):
+        return
+    height, niri = display_scale_sizes(root)["height"], display_scale_files(root)[2]
+    if height != 48 or niri is not None:
+        out_errors.append(f"❌ waybar-display-scale without niri.jsonc: set the height to {height!r}, expected 48, "
+                          f"and {'left no niri.jsonc' if niri is None else 'created a niri.jsonc'}.")
+
+
+def check_display_scale_keeps_button_widths(workdir, out_errors):
+    """The widths of the window buttons in niri.jsonc stay as they are; only their icons follow the display.
+
+    niri_window_buttons heeds min_button_width and max_button_width only
+    with titles shown. The script used to set both to the size of a launcher
+    icon, which changed nothing without titles, and took the widths of a
+    user who showed the titles, and with them the titles, at the next login
+    or change of display.
+    """
+    root = display_scale_home(workdir, "eDP-1 128.34 1920 1080\n")
+    path = os.path.join(root, "config", "waybar", "niri.jsonc")
+    with open(path) as f:
+        skel = f.read()
+    shown = skel.replace('"show_window_titles": false,',
+                         '"show_window_titles": true,\n    "min_button_width": 150,\n    "max_button_width": 235,')
+    if shown == skel:
+        out_errors.append(f"❌ {WAYBAR_NIRI_CONFIG} has no \"show_window_titles\": false, to show the titles in place of.")
+        return
+    write_file(path, shown)
+    if not display_scale_ran("with titles shown", display_scale_run(root), out_errors):
+        return
+    buttons = jsonc_loads(display_scale_files(root)[2]).get(WINDOW_BUTTONS, {})
+    got = {key: buttons.get(key) for key in ("min_button_width", "max_button_width", "icon_size")}
+    want = {"min_button_width": 150, "max_button_width": 235, "icon_size": 36}
+    if got != want:
+        out_errors.append(f"❌ waybar-display-scale with titles shown under niri set {got!r}, expected {want!r}: the "
+                          f"widths of the buttons are the user's.")
 
 
 def check_display_scale_leaves_other_sizes(workdir, out_errors):
@@ -3721,7 +4002,7 @@ def check_display_scale_leaves_other_sizes(workdir, out_errors):
         root = display_scale_home(workdir, "eDP-1 128.34 1920 1080\n", style)
         if not display_scale_ran(label, display_scale_run(root), out_errors):
             continue
-        config, patched = display_scale_files(root)
+        config, patched, _ = display_scale_files(root)
         font = display_scale_sizes(root)["font-size of * {"]
         if font != want_font:
             out_errors.append(f"❌ waybar-display-scale, {label}: font-size of * {{ is {font!r}, expected {want_font!r}.")
@@ -3792,12 +4073,14 @@ def check_display_scale_respawns_by_launch(workdir, out_errors):
     called launch by name or by its installed path would miss it.
     """
     root = display_scale_home(workdir, "eDP-1 128.34 1920 1080\n")
-    run = display_scale_run(root, waybar_running=True)
+    with waybar_stand_in() as pid:
+        run = display_scale_run(root, waybar_running=pid)
     if not display_scale_ran("with a waybar started by hand", run, out_errors):
         return
-    if "pkill -x waybar" not in run["calls"] or run["calls"][-1:] != ["launch waybar"]:
+    launched = " ".join(["launch", "waybar"] + WAYBAR_STAND_IN_ARGS)
+    if "pkill -x waybar" not in run["calls"] or run["calls"][-1:] != [launched]:
         out_errors.append(f"❌ waybar-display-scale with a waybar started by hand: stub calls {run['calls']!r}; "
-                          f"expected pkill -x waybar and, last, launch waybar through DITANA_LAUNCH_BIN.")
+                          f"expected pkill -x waybar and, last, {launched} through DITANA_LAUNCH_BIN.")
 
 
 def check_display_scale_second_run(workdir, out_errors):
@@ -3834,7 +4117,9 @@ def check_display_scale_unusable_display_info(workdir, out_errors):
     unset, and under set -u the script stopped: --once with status 1, the
     service every three seconds, restarted by Restart=always. A first line
     without a usable width is sized by the DPI alone, as before the width
-    counted: for the Dell's DPI that is 59/59/52/59 with the font at 18 px.
+    counted: for the Dell's DPI that is 59/59/52/59 with the font at 18 px, and
+    44 px for the icons of the window buttons, with room for four of them in
+    225 px.
     """
     untouched = [
         ("no display-info", None),
@@ -3861,7 +4146,7 @@ def check_display_scale_unusable_display_info(workdir, out_errors):
         if not display_scale_ran(f"with {label}", display_scale_run(root), out_errors):
             continue
         got = display_scale_sizes(root)
-        want = expected_display_scale_sizes(59, 59, 52, 59, 18)
+        want = expected_display_scale_sizes(59, 59, 52, 59, 18, 44, 225)
         if got != want:
             out_errors.append(f"❌ waybar-display-scale with {label} ({display_info.strip()}) set {got!r}, "
                               f"expected the sizes by DPI alone {want!r}.")
@@ -3889,7 +4174,7 @@ def check_display_scale_arguments(workdir, out_errors):
         if len(watches) != 1 or not watches[0].endswith(" " + root):
             out_errors.append(f"❌ waybar-display-scale without arguments ran {watches!r}; expected one "
                               f"inotifywait on {root}, the directory of DITANA_DISPLAY_INFO.")
-        if display_scale_sizes(root) != expected_display_scale_sizes(48, 48, 42, 48, 15):
+        if display_scale_sizes(root) != expected_display_scale_sizes(48, 48, 42, 48, 15, 36, 193):
             out_errors.append(f"❌ waybar-display-scale without arguments did not size the bar for the Dell laptop: "
                               f"{display_scale_sizes(root)!r}.")
 
@@ -3928,6 +4213,8 @@ if missing_tools:
 else:
     with tempfile.TemporaryDirectory() as workdir:
         check_display_scale_sizes(workdir, display_scale_errors)
+        check_display_scale_without_niri(workdir, display_scale_errors)
+        check_display_scale_keeps_button_widths(workdir, display_scale_errors)
         check_display_scale_leaves_other_sizes(workdir, display_scale_errors)
         check_display_scale_own_font_rule(workdir, display_scale_errors)
         check_display_scale_restarts_on_change(workdir, display_scale_errors)
@@ -3950,35 +4237,485 @@ if thunar_errors:
     errors = True
 
 # ---------------------------------------------------------------------------
-# Every program found within /usr/lib/ditana/ that the niri config of the
-# skel calls is shipped.
+# The niri configuration of the skel, as the installer leaves it: config.kdl
+# on its own, and with workspace-sorting.kdl, which the option that sorts and
+# tidies up the workspaces adds to it.
 # ---------------------------------------------------------------------------
 
+NIRI_SETTING = 'install-niri'
 NIRI_CONFIG = '/etc/skel/.config/niri/config.kdl'
+SORTING_SETTING = 'enable-niri-workspace-sorting'
+SORTING_CONFIG = '/etc/skel/.config/niri/workspace-sorting.kdl'
+
+# One key binding, which the files of the skel write on a line of its own.
+NIRI_BIND_RE = re.compile(r'(?P<key>[\w+]+)(?P<props>(?:\s+[\w-]+=(?:"[^"]*"|[\w.]+))*)\s*\{\s*(?P<action>.+?);\s*\}')
+NIRI_MODIFIERS = {'mod', 'super', 'ctrl', 'shift', 'alt', 'iso_level3_shift', 'iso_level5_shift'}
 
 
-def check_niri_binds(all_settings, out_errors):
-    """Every program under /usr/lib/ditana/ that the niri config of the skel calls is shipped by some setting.
+def named_setting(all_settings, name):
+    return next((s for s in all_settings if s.get('name') == name), {})
+
+
+def installed_niri_config(all_settings, sorting, workdir, backwards=False):
+    """The directory of the niri configuration as the installer leaves it in the skel, below WORKDIR, with or without the option SORTING_SETTING.
+
+    The installer copies the files of every enabled setting and then runs the
+    lines of their early-chroot-script, setting by setting, in an order it
+    does not define; BACKWARDS runs them in the opposite order.
+    """
+    root = tempfile.mkdtemp(dir=workdir)
+    enabled = [named_setting(all_settings, name) for name in [NIRI_SETTING] + [SORTING_SETTING] * sorting]
+    for s in enabled:
+        for f in s.get('files', []):
+            if f.startswith(os.path.dirname(NIRI_CONFIG) + '/'):
+                os.makedirs(os.path.dirname(root + f), exist_ok=True)
+                shutil.copy(repo_path(f), root + f)
+    for s in reversed(enabled) if backwards else enabled:
+        script = "\n".join(s.get('early-chroot-script', [])).replace("/etc/skel/", root + "/etc/skel/")
+        res = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
+                             env=dict(os.environ, KEYBOARD_DELAY="250", KEYBOARD_RATE="40"))
+        if res.returncode != 0:
+            raise RuntimeError(f"early-chroot-script of '{s.get('name')}' failed: {res.stderr.strip()}")
+    return os.path.dirname(root + NIRI_CONFIG)
+
+
+def niri_config_lines(path):
+    """The lines of the niri configuration at PATH, stripped and without comments, each include replaced by the lines of the file it names."""
+    lines = []
+    with open(path) as f:
+        for line in map(str.strip, f):
+            if line.startswith('include '):
+                lines += niri_config_lines(os.path.join(os.path.dirname(path), shlex.split(line)[-1]))
+            elif line and not line.startswith('//'):
+                lines.append(line)
+    return lines
+
+
+def niri_key(text):
+    """The key of a binding, independent of the order of its modifiers and of case, as niri takes it.
+
+    Mod+Shift+Ctrl+Left and Mod+Ctrl+Shift+Left are the same key.
+    """
+    *modifiers, trigger = text.lower().split('+')
+    if not set(modifiers) <= NIRI_MODIFIERS:
+        raise ValueError(f"unknown modifier in the key {text}")
+    return '+'.join(sorted(modifiers) + [trigger])
+
+
+def niri_binds(lines):
+    """The key bindings in LINES, as niri_config_lines() gives them: {key: (properties, action with its arguments)}.
+
+    Like niri, it has a later binding replace an earlier one of the same key,
+    which is how workspace-sorting.kdl takes over keys of config.kdl. A line
+    between binds { and its } that is no binding raises ValueError, so that
+    no key goes unchecked.
+    """
+    binds, inside = {}, False
+    for line in lines:
+        if line == 'binds {':
+            inside = True
+        elif inside and line == '}':
+            inside = False
+        elif inside:
+            match = NIRI_BIND_RE.fullmatch(line)
+            if match is None:
+                raise ValueError(f"cannot read the key binding {line!r}")
+            properties = dict(p.split('=', 1) for p in shlex.split(match['props']))
+            binds[niri_key(match['key'])] = properties, shlex.split(match['action'])
+    return binds
+
+
+def niri_starts(lines):
+    """The commands that niri runs at its start by LINES, as niri_config_lines() gives them, each as an argument list."""
+    starts = []
+    for line in lines:
+        words = shlex.split(line) if line.startswith('spawn-') else ['']
+        if words[0] == 'spawn-at-startup':
+            starts.append(words[1:])
+        elif words[0] == 'spawn-sh-at-startup':
+            starts.append(['sh', '-c', words[1]])
+    return starts
+
+
+def check_niri_config_reading(out_errors):
+    """What niri_binds() and niri_starts() make of the forms that a niri configuration can take.
+
+    The checks below see the key bindings and the programs only through them.
+    """
+    lines = ['binds {', 'Mod+Shift+A { quit; }', 'Print allow-when-locked=true hotkey-overlay-title=null { screenshot; }', '}',
+             'spawn-at-startup "waybar"', 'spawn-sh-at-startup "waybar -c ~/x"', 'binds {',
+             'Shift+Mod+a repeat=false hotkey-overlay-title="A; B" { spawn "/bin/x" "a b"; }', '}']
+    binds = {'mod+shift+a': ({'repeat': 'false', 'hotkey-overlay-title': 'A; B'}, ['spawn', '/bin/x', 'a b']),
+             'print': ({'allow-when-locked': 'true', 'hotkey-overlay-title': 'null'}, ['screenshot'])}
+    starts = [['waybar'], ['sh', '-c', 'waybar -c ~/x']]
+    got = niri_binds(lines), niri_starts(lines)
+    if got != (binds, starts):
+        out_errors.append(f"❌ The niri configuration {lines!r} reads as {got!r}, expected {(binds, starts)!r}.")
+
+
+def check_niri_programs(all_settings, out_errors):
+    """Every program under /usr/lib/ditana/ that the niri configuration of the skel calls is shipped along with it.
 
     Mod+N opens the rename dialog, for instance. A key bound to a program
     that is not there does nothing visible: niri writes the error to the
     journal when it fails to start the program, and nothing appears on
-    screen.
+    screen. workspace-sorting.kdl comes from the option that sorts the
+    workspaces, so that option ships what it calls; config.kdl may call what
+    any setting ships.
     """
-    shipped = {f for s in all_settings for f in s.get('files', [])}
-    with open(repo_path(NIRI_CONFIG)) as f:
-        programs = sorted(set(DITANA_PROGRAM_RE.findall(f.read())))
-    for program in programs:
-        if program not in shipped:
-            out_errors.append(f"❌ {NIRI_CONFIG} names {program}, which no setting ships.")
+    shipped = {NIRI_CONFIG: {f for s in all_settings for f in s.get('files', [])},
+               SORTING_CONFIG: set(named_setting(all_settings, SORTING_SETTING).get('files', []))}
+    for config, files in shipped.items():
+        with open(repo_path(config)) as f:
+            for program in sorted(set(DITANA_PROGRAM_RE.findall(f.read())) - files):
+                out_errors.append(f"❌ {config} names {program}, which "
+                                  f"{'no setting' if config == NIRI_CONFIG else SORTING_SETTING + ' does not'} "
+                                  f"ship{'s' if config == NIRI_CONFIG else ''}.")
 
 
-print("🔍 Checking programs under /usr/lib/ditana/ that the niri config of the skel calls...")
-niri_bind_errors = []
-check_niri_binds(settings, niri_bind_errors)
-for line in niri_bind_errors:
+def check_niri_starts_waybar(all_settings, starts, workdir, out_errors):
+    """niri starts waybar once, with -c on niri.jsonc in the home of the user, and Wayfire starts it without arguments.
+
+    Which of the two configurations waybar reads is settled by how it is
+    started, so nothing has to find out about the desktop, and no file has to
+    be swapped. The command runs as niri runs it, with a waybar that writes
+    down its arguments: niri expands neither "~" nor a variable in an
+    argument, only a shell does, and waybar does neither for the file that
+    follows -c, so a plain spawn-at-startup would leave the user without a
+    bar.
+    """
+    home = tempfile.mkdtemp(dir=workdir)
+    write_file(os.path.join(home, "waybar"), '#!/bin/sh\nprintf "%s\\n" "$@" >> "$HOME/arguments"\n')
+    os.chmod(os.path.join(home, "waybar"), 0o755)
+    started = [command for command in starts if any('waybar' in word for word in command)]
+    for command in started:
+        try:
+            subprocess.run([shutil.which(command[0], path=f"{home}:/usr/bin:/bin") or command[0]] + command[1:],
+                           env={"HOME": home, "PATH": f"{home}:/usr/bin:/bin"}, timeout=HELPER_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    got = read_lines(os.path.join(home, "arguments"))
+    expected = ["-c", home + WAYBAR_NIRI_CONFIG.removeprefix('/etc/skel')]
+    if len(started) != 1 or got != expected:
+        out_errors.append(f"❌ {NIRI_CONFIG} starts waybar through {started!r}, which gives it the arguments {got!r}; "
+                          f"expected one start, with {expected!r}.")
+
+    wayfire = [command for desktop, command in named_setting(all_settings, 'install-wayfire').get('autostart', [])
+               if 'waybar' in command]
+    if wayfire != ['/usr/bin/waybar']:
+        out_errors.append(f"❌ install-wayfire starts waybar through {wayfire!r}, expected /usr/bin/waybar alone, which "
+                          f"reads {WAYBAR_CONFIG}.")
+
+
+def check_niri_validates(directories, out_errors):
+    """niri itself takes the configuration, with and without the option that sorts the workspaces.
+
+    A configuration with a mistake in it does not load, and niri starts with
+    its built-in one, without Ditana's key bindings. That one starts waybar
+    without -c, so the bar is the one of config.jsonc, whose taskbar shows
+    the windows of every workspace. The KDL syntax check cannot tell whether
+    niri knows a node, an action or a property, nor whether a file that is
+    included is there.
+    """
+    if not shutil.which("niri"):
+        skip("niri", "No niri here: skipping the validation of its configuration.", out_errors)
+        return
+    for label, directory in directories.items():
+        ok, message = run_check(["niri", "validate", "-c", os.path.join(directory, os.path.basename(NIRI_CONFIG))])
+        if not ok:
+            out_errors.append(f"❌ niri does not take its configuration {label}: {message.strip()}")
+
+
+NAMED_WORKSPACES = '/usr/lib/ditana/named-workspaces.py'
+ROW_ORDER = '/usr/lib/ditana/row-order.py'
+MOVE_COLUMN = '/usr/lib/ditana/move-column.py'
+NIRI_STATE = '/usr/lib/ditana/niri_state.py'
+SORTING_FILES = {SORTING_CONFIG, NAMED_WORKSPACES, ROW_ORDER, MOVE_COLUMN, NIRI_STATE}
+
+# The keys that the option adds, with what they start. niri moves a column
+# into a new workspace by itself (since niri-git r322), and move-column.py
+# sees to the name of the workspace the column leaves, as for every other
+# move.
+SORTING_KEYS = {
+    'Mod+Shift+N': [ROW_ORDER, 'toggle-priority'],
+    'Mod+Ctrl+Shift+Page_Up': [MOVE_COLUMN, 'move-column-to-new-workspace-above'],
+    'Mod+Ctrl+Shift+Page_Down': [MOVE_COLUMN, 'move-column-to-new-workspace-below'],
+    'Mod+Ctrl+Shift+I': [MOVE_COLUMN, 'move-column-to-new-workspace-above'],
+    'Mod+Ctrl+Shift+U': [MOVE_COLUMN, 'move-column-to-new-workspace-below'],
+}
+# The actions of niri that can take the last window out of a workspace.
+MOVES_ELSEWHERE_RE = re.compile(r'move-(?:column|window)-.*(?:workspace|monitor)')
+
+
+def check_sorting_setting(all_settings, out_errors):
+    """The option stands beside niri in the dialog, only where niri is installed, is off unless chosen, and brings all it needs.
+
+    row-order.py watches every key, so nobody gets it without having chosen
+    it. Its files come with the option alone: where it is off, the programs
+    are not there either. niri_state.py is the module that the others import,
+    and a helper without it ends at once, without a word on screen, as does
+    one without python. Without python-jeepney, row-order.py runs and sorts
+    nothing.
+    """
+    niri, option = named_setting(all_settings, NIRI_SETTING), named_setting(all_settings, SORTING_SETTING)
+    for field, want in (('dialog-name', niri.get('dialog-name')), ('available', f'`{NIRI_SETTING}`'),
+                        ('default-value', False)):
+        if option.get(field) != want:
+            out_errors.append(f"❌ Setting '{SORTING_SETTING}' has {field} {option.get(field)!r}, expected {want!r}.")
+    if set(option.get('files', [])) != SORTING_FILES:
+        out_errors.append(f"❌ Setting '{SORTING_SETTING}' ships {sorted(option.get('files', []))!r}, expected "
+                          f"{sorted(SORTING_FILES)!r}.")
+    for s in all_settings:
+        also = sorted(SORTING_FILES & set(s.get('files', [])))
+        if also and s is not option:
+            out_errors.append(f"❌ Setting '{s.get('name')}' ships {also!r}, which come with '{SORTING_SETTING}' alone.")
+    missing = {'python', 'python-jeepney'} - set(option.get('arch-packages', []))
+    if missing:
+        out_errors.append(f"❌ Setting '{SORTING_SETTING}' does not install {', '.join(sorted(missing))}.")
+
+
+def check_sorting_description(all_settings, out_errors):
+    """The help text of the option says that a program gets every key press, how, and what it keeps of it.
+
+    A program that learns about every key, passwords included, is nothing to
+    find out about later. The installer shows the text on the console, whose
+    Terminus fonts lack the star that marks a workspace, so the text says
+    "star".
+    """
+    text = named_setting(all_settings, SORTING_SETTING).get('long-description', '')
+    for phrase in ("accessibility interface", "every key press", "passwords", ROW_ORDER,
+                   "keeps only in which workspace something was typed"):
+        if phrase not in text:
+            out_errors.append(f"❌ The long-description of '{SORTING_SETTING}' does not say {phrase!r}: it has to state "
+                              f"how the sorting learns about every key press and what it keeps of it.")
+    if "★" in text:
+        out_errors.append(f"❌ The long-description of '{SORTING_SETTING}' holds a ★, which the fonts of the "
+                          f"installer's console lack.")
+
+
+def check_sorting_off(lines, out_errors):
+    """Without the option, niri runs and binds nothing of it: its key bindings are niri's own, and the new keys are free."""
+    names = {os.path.basename(f) for f in SORTING_FILES}
+    for line in lines:
+        if any(name in line for name in names):
+            out_errors.append(f"❌ Without '{SORTING_SETTING}', the niri configuration still has the line {line!r}.")
+    binds = niri_binds(lines)
+    for key in SORTING_KEYS:
+        if niri_key(key) in binds:
+            out_errors.append(f"❌ Without '{SORTING_SETTING}', {key} is bound to {binds[niri_key(key)][1]!r}.")
+
+
+def check_sorting_on(off, on, out_errors):
+    """With the option, its two watchers run, its keys are bound, and every key that moves a column elsewhere does it through move-column.py.
+
+    OFF and ON are the lines of the niri configuration without and with the
+    option. A key that still moved a column by niri's own action could leave
+    an empty workspace with a name behind, which nothing would ever remove:
+    named-workspaces.py sees such a move as one that move-column.py has taken
+    care of. Whatever else config.kdl binds stays as it is, and so does the
+    action behind each of those keys, so that a key added to config.kdl one
+    day, or changed there, needs its counterpart in workspace-sorting.kdl.
+    """
+    expected = {key: ['spawn', MOVE_COLUMN] + action if MOVES_ELSEWHERE_RE.match(action[0]) else action
+                for key, (_, action) in niri_binds(off).items()}
+    expected.update({niri_key(key): ['spawn'] + command for key, command in SORTING_KEYS.items()})
+    got = {key: action for key, (_, action) in niri_binds(on).items()}
+    for key in sorted(set(expected) | set(got)):
+        if got.get(key) != expected.get(key):
+            out_errors.append(f"❌ With '{SORTING_SETTING}', {key} is bound to {got.get(key)!r}, expected "
+                              f"{expected.get(key)!r}.")
+    starts = [command[-1] for command in niri_starts(on) if command not in niri_starts(off)]
+    if sorted(starts) != sorted([NAMED_WORKSPACES, ROW_ORDER]):
+        out_errors.append(f"❌ With '{SORTING_SETTING}', niri starts {starts!r} in addition, expected "
+                          f"{NAMED_WORKSPACES} and {ROW_ORDER}, each once.")
+
+
+def check_sorting_repeats(off, on, out_errors):
+    """No key of the option repeats while it is held down, and the mouse wheel keeps the pause between two steps that it has without it.
+
+    niri repeats a key binding like the keyboard does a letter, at the rate
+    chosen during installation, unless told otherwise. Here every repetition
+    would start another program, and Mod+Shift+N would leave the mark on or
+    off as it happens.
+    """
+    without = niri_binds(off)
+    for key, (properties, action) in niri_binds(on).items():
+        if action[0] != 'spawn' or action[1] not in SORTING_FILES:
+            continue
+        if 'scroll' in key:
+            want = {'cooldown-ms': without[key][0].get('cooldown-ms')} if key in without else {}
+        else:
+            want = {'repeat': 'false'}
+        got = {name: properties.get(name) for name in want}
+        if got != want:
+            out_errors.append(f"❌ With '{SORTING_SETTING}', {key} has {got!r}, expected {want!r}.")
+
+
+def check_sorting_hotkey_list(on, out_errors):
+    """The list of hotkeys on Mod+F1 shows what the option adds, under titles, and goes on showing what it showed before.
+
+    niri lists every key with Mod that starts a program: under its title, not
+    at all where the title is null, or else as the bare command, which tells
+    nobody what it does. Keys that start the same program with the same
+    arguments make one entry, so one of them carries the title. The keys of
+    niri's own "Move Column to Workspace Down" and "... Up" start a program
+    with the option, so niri would list both as not bound, unless
+    hide-not-bound is set, and the titles of these keys take their place.
+    The keys for the other monitors and for the workspaces by number are not
+    in niri's list without the option either.
+    """
+    titles = {}
+    for key, (properties, action) in niri_binds(on).items():
+        if action[0] == 'spawn' and action[1] in SORTING_FILES and 'scroll' not in key:
+            titles.setdefault(tuple(action[1:]), set()).add(properties.get('hotkey-overlay-title'))
+    down, up = ((MOVE_COLUMN, f'move-column-to-workspace-{where}') for where in ('down', 'up'))
+    listed = {tuple(command) for command in SORTING_KEYS.values()} | {down, up}
+    for command, given in sorted(titles.items()):
+        texts = {title for title in given if title not in (None, 'null')}
+        if (command in listed) != bool(texts) or not given - {None}:
+            out_errors.append(f"❌ The list of hotkeys shows the keys for {shlex.join(command)} "
+                              f"{'as ' + repr(sorted(texts)) if texts else 'without a title' if None in given else 'not at all'}"
+                              f", expected {'a title' if command in listed else 'hotkey-overlay-title=null'}.")
+    for command, title in ((down, "Move Column to Workspace Down"), (up, "Move Column to Workspace Up")):
+        if title not in titles.get(command, ()):
+            out_errors.append(f"❌ The list of hotkeys lacks niri's own {title!r} for {shlex.join(command)}.")
+    if 'hide-not-bound' not in on:
+        out_errors.append(f"❌ {SORTING_CONFIG} does not set hide-not-bound, so the list of hotkeys shows niri's own "
+                          f"moves to another workspace as not bound.")
+
+
+def check_niri_config(all_settings, out_errors):
+    check_niri_config_reading(out_errors)
+    check_niri_programs(all_settings, out_errors)
+    check_sorting_setting(all_settings, out_errors)
+    check_sorting_description(all_settings, out_errors)
+    with tempfile.TemporaryDirectory() as workdir:
+        try:
+            directories = {label: installed_niri_config(all_settings, sorting, workdir, backwards)
+                           for label, sorting, backwards in (
+                               (f"without '{SORTING_SETTING}'", False, False), (f"with '{SORTING_SETTING}'", True, False),
+                               (f"with '{SORTING_SETTING}', its script run first", True, True))}
+            off, on, reverse = (niri_config_lines(os.path.join(directory, os.path.basename(NIRI_CONFIG)))
+                                for directory in directories.values())
+            if reverse != on:
+                out_errors.append(f"❌ The niri configuration with '{SORTING_SETTING}' depends on the order in which the "
+                                  f"installer runs the settings, which it does not define.")
+            check_niri_starts_waybar(all_settings, niri_starts(on), workdir, out_errors)
+            check_sorting_off(off, out_errors)
+            check_sorting_on(off, on, out_errors)
+            check_sorting_repeats(off, on, out_errors)
+            check_sorting_hotkey_list(on, out_errors)
+        except (OSError, RuntimeError, ValueError) as e:
+            out_errors.append(f"❌ The niri configuration as installed cannot be read: {e}")
+        else:
+            check_niri_validates(directories, out_errors)
+
+
+print("🔍 Checking the niri configuration, with and without the option that sorts the workspaces...")
+niri_config_errors = []
+check_niri_config(settings, niri_config_errors)
+for line in niri_config_errors:
     print(line)
-if niri_bind_errors:
+if niri_config_errors:
+    errors = True
+
+# ---------------------------------------------------------------------------
+# The tests of the helpers for niri's workspaces, in tests/.
+#
+# They run the helpers against a stand-in for niri and mostly wait: for a
+# key to count, for the workspaces to settle, or long enough to see that
+# nothing happens. So the tests of a file are dealt out to several processes
+# that run side by side.
+# ---------------------------------------------------------------------------
+
+TESTS_DIR = 'tests'
+# The interpreter that the helpers name in their first line. python-jeepney
+# is installed for it, and not for the one of the virtual environment in which
+# pre-commit runs this script.
+HELPER_PYTHON = '/usr/bin/python3'
+TESTS_PER_PROCESS = 25
+TESTS_TIMEOUT = 300
+
+
+def helper_test_names(path):
+    """The tests in the file at PATH, as Class.test_name, in their order."""
+    with open(path, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    return [f"{definition.name}.{function.name}" for definition in tree.body if isinstance(definition, ast.ClassDef)
+            for function in definition.body
+            if isinstance(function, ast.FunctionDef) and function.name.startswith("test")]
+
+
+def run_helper_tests(path, names):
+    """Runs the tests NAMES of the file at PATH in a process of their own: (how many ran, how many skipped, output), or (0, 0, output) unless all went well.
+
+    The doctests of the helper, which have no name here, run every time.
+    """
+    argv = [HELPER_PYTHON if os.path.exists(HELPER_PYTHON) else sys.executable, "-B", path]
+    argv += [word for name in names for word in ("-k", f"*.{name}")]
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, start_new_session=True)
+    try:
+        output, _ = process.communicate(timeout=TESTS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        output, _ = process.communicate()
+        return 0, 0, f"{output}\nnot done after {TESTS_TIMEOUT} s"
+    ran = re.search(r"^Ran (\d+) tests? in .*\n\nOK(?: \(skipped=(\d+)\))?$", output, re.M)
+    if process.returncode != 0 or ran is None:
+        return 0, 0, output
+    return int(ran[1]), int(ran[2] or 0), output
+
+
+def check_helper_tests(out_errors):
+    """The tests in tests/ pass, every one of them.
+
+    Each file there that is named test_*.py holds tests, and any that could
+    not run would otherwise go unnoticed: the tests of how row-order.py
+    watches the keyboard need python-jeepney and a D-Bus bus of their own,
+    and skip without them, which counts as a skip of this script as well.
+    """
+    paths = sorted(os.path.join(TESTS_DIR, name) for name in os.listdir(TESTS_DIR) if re.fullmatch(r"test_.*\.py", name))
+    shares = []
+    for path in paths:
+        names = helper_test_names(path)
+        count = -(-len(names) // TESTS_PER_PROCESS)
+        shares += [(path, names[i::count]) for i in range(count)]
+        if not names:
+            out_errors.append(f"❌ {path} holds no test.")
+    with concurrent.futures.ThreadPoolExecutor(max(len(shares), 1)) as pool:
+        results = list(pool.map(lambda share: run_helper_tests(*share), shares))
+    skipped = 0
+    for (path, names), (ran, skips, output) in zip(shares, results):
+        skipped += skips
+        if ran < len(names):
+            out_errors.append(f"❌ {path}: " + (f"only {ran} of {len(names)} tests ran." if ran else "failed.") + "\n"
+                              + output.strip())
+    if skipped:
+        skip("jeepney-dbus-daemon", f"No python-jeepney or no dbus-daemon here: skipping {skipped} tests of how "
+             f"row-order.py watches the keyboard.", out_errors)
+
+
+def check_tests_not_shipped(out_errors):
+    """The tests stay in the repository: none lies in folders/, which the installer copies from, and no archive packs tests/."""
+    tests = set(os.listdir(TESTS_DIR))
+    for root, _, files in os.walk("folders"):
+        out_errors += [f"❌ {os.path.join(root, name)} is a test. Tests belong in {TESTS_DIR}/, which is not shipped."
+                       for name in files if name.startswith("test_") or name in tests]
+    for path in WORKFLOWS:
+        with open(path) as f:
+            packed = re.search(r"tar czf (?:.*\\\n)*.*", f.read())
+        if packed and re.search(rf"(?<!\S){TESTS_DIR}/?(?!\S)", packed[0]):
+            out_errors.append(f"❌ {path} packs {TESTS_DIR}/ into the archive that the installer downloads.")
+
+
+print("🔍 Running the tests of the helpers for niri's workspaces...")
+helper_test_errors = []
+check_helper_tests(helper_test_errors)
+check_tests_not_shipped(helper_test_errors)
+for line in helper_test_errors:
+    print(line)
+if helper_test_errors:
     errors = True
 
 # ---------------------------------------------------------------------------
@@ -5393,8 +6130,25 @@ def check_no_extract_patterns_one_package(calls, hits, out_errors):
                                   f"{len(packages)} packages, {listing}: it blocks more than it is meant to.")
 
 
+def check_window_buttons_package(hits, out_errors):
+    """The package of the window buttons installs the module where niri.jsonc has waybar load it from.
+
+    waybar writes an error to its log where the file is missing and goes on
+    without the module, so that niri would have a bar without a taskbar.
+    HITS is what repository_matches() found, the path of the module among its
+    patterns. The package is in the Ditana repository alone.
+    """
+    path = WINDOW_BUTTONS_OPTIONS['module_path'].lstrip('/')
+    if WINDOW_BUTTONS_PACKAGE not in hits[path]:
+        out_errors.append(f"❌ The package {WINDOW_BUTTONS_PACKAGE} in the Ditana repository does not install /{path}, "
+                          f"from where {WAYBAR_NIRI_CONFIG} has waybar load the window buttons.")
+
+
 def check_no_extract(all_settings, out_errors):
     """Runs the checks of the NoExtract patterns and of the private copy of the file lists they are compared with.
+
+    The check of the package of the window buttons comes along, since it reads
+    the same file lists.
 
     Returns the user units that the file lists in the repositories hold for
     each package of USER_UNIT_PACKAGES, as repository_matches() finds them,
@@ -5411,8 +6165,8 @@ def check_no_extract(all_settings, out_errors):
         missing = [tool for tool in ("pacman", "fakeroot") if shutil.which(tool) is None]
         if missing:
             skip("pacman-fakeroot", f"No {' and no '.join(missing)} here: skipping the checks of the private copy of "
-                 f"the file lists, and of the NoExtract patterns, the dependencies they rest on and the user units of "
-                 f"the portals and of nautilus against the repositories.", out_errors)
+                 f"the file lists, and of the NoExtract patterns, the dependencies they rest on, the user units of the "
+                 f"portals and of nautilus and the package of the window buttons against the repositories.", out_errors)
             return None
         check_file_lists_keep_copy(workdir, out_errors)
         check_file_lists_unreadable(workdir, out_errors)
@@ -5424,8 +6178,9 @@ def check_no_extract(all_settings, out_errors):
             repos["ditana"] = f"Include = {DITANA_MIRRORLIST}"
         else:
             skip("ditana-mirrorlist", f"No {DITANA_MIRRORLIST} here: comparing the NoExtract patterns with the Arch "
-                 f"repositories only.", out_errors)
+                 f"repositories only, and skipping the check of the package of the window buttons.", out_errors)
         patterns = list(dict.fromkeys(p for _, _, ps in calls for p in ps))
+        patterns.append(WINDOW_BUTTONS_OPTIONS['module_path'].lstrip('/'))
         try:
             hits, files, units, problem = repository_matches(package_databases_path(), repos, patterns,
                                                              USER_UNIT_PACKAGES, workdir)
@@ -5434,12 +6189,15 @@ def check_no_extract(all_settings, out_errors):
             return None
         if problem is not None:
             skip("file-lists", f"{problem}: skipping the checks of the NoExtract patterns, the dependencies they rest "
-                 f"on and the user units of the portals and of nautilus against the repositories.", out_errors)
+                 f"on, the user units of the portals and of nautilus and the package of the window buttons against the "
+                 f"repositories.", out_errors)
             return None
         own = [p for name, _, ps in calls if name == BLOCK_LOCALSEARCH for p in ps]
         check_localsearch_entry_points(own, files, out_errors)
         check_localsearch_spares_other_files(own, files, out_errors)
         check_no_extract_patterns_one_package(calls, hits, out_errors)
+        if "ditana" in repos:
+            check_window_buttons_package(hits, out_errors)
         try:
             depends = package_dependencies(package_databases_path(), repos,
                                            {package for package, _, _ in NAUTILUS_DEPENDENCIES})

@@ -28,6 +28,16 @@
                   "python" // for the workspace helpers, even though uwsm happens to pull it in as well
   }
 
+// The bar under niri, which niri starts with -c on niri.jsonc. That file includes config.jsonc, the
+// configuration for Wayfire, and puts the windows of the active workspace in place of its taskbar,
+// through the module that niri_window_buttons brings. The package depends on waybar, so without
+// install-waybar, as an answer file can have it, neither comes, and niri has no bar.
+- name="install-waybar-niri" \
+  default-value="`install-waybar AND install-niri`" {
+    files "/etc/skel/.config/waybar/niri.jsonc"
+    arch-packages "niri_window_buttons"
+  }
+
 - name="install-waybar-display-scale" \
   default-value="`install-waybar`" {
     files "/usr/lib/systemd/user/waybar-display-scale.service" \

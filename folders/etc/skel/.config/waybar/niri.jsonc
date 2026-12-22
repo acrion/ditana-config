@@ -1,0 +1,45 @@
+// -*- mode: jsonc -*-
+{
+  // The configuration of waybar under niri, which starts waybar with -c on
+  // this file. Everything that is not set here comes from config.jsonc, the
+  // configuration for Wayfire: where both files set an option, waybar takes
+  // the one of the file that includes the other.
+  "include": "~/.config/waybar/config.jsonc",
+  "modules-center": [
+    "custom/workspaces",
+    "cffi/niri_window_buttons"
+  ],
+  // A button for each window on the active workspace of this bar's output,
+  // in place of wlr/taskbar, which shows the windows of all workspaces. Only
+  // the icon is shown; the title appears in the tooltip. A left click focuses
+  // the window, a middle click closes it, and a right click opens the menu of
+  // the module. By default, the module maximizes the column on a left click
+  // on the focused window, and the window on a double click; neither happens
+  // here. The mouse wheel does nothing to the windows either: where the
+  // buttons do not fit, it scrolls through them.
+  //
+  // The buttons give way to the rest of the bar, but style.css keeps room
+  // for four of them, even where they then lie over the launchers.
+  // waybar-display-scale adjusts icon_size to the height of the bar, like the
+  // sizes in config.jsonc, and that room along with it. min_button_width and
+  // max_button_width are left to the module, which heeds them only with
+  // titles shown: its defaults leave room for a title, and
+  // waybar-display-scale leaves values set here as they are.
+  "cffi/niri_window_buttons": {
+    "module_path": "/usr/lib/waybar/libniri_window_buttons.so",
+    "only_current_workspace": true,
+    "show_window_titles": false,
+    "icon_size": 48,
+    "fill_available_width": true,
+    "tooltip_delay": 300,
+    "click_actions": {
+      "left_click_unfocused": "focus-window",
+      "left_click_focused": "focus-window",
+      "double_click": "none",
+      "middle_click_unfocused": "close-window",
+      "middle_click_focused": "close-window",
+      "scroll_up": "none",
+      "scroll_down": "none",
+    },
+  },
+}

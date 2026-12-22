@@ -50,3 +50,33 @@
       \ // Its launcher would put a second file manager into the menus.
       #"/usr/lib/ditana/no-extract "Ditana keeps nautilus, which comes with xdg-desktop-portal-gnome for niri, out of the way: the NoExtract lines that follow keep pacman from extracting its D-Bus service for org.freedesktop.FileManager1 and its launcher. To get them back, remove this comment and those lines, then run 'pacman -S nautilus'." usr/share/dbus-1/services/org.freedesktop.FileManager1.service usr/share/applications/org.gnome.Nautilus.desktop"#
   }
+
+- name="enable-niri-workspace-sorting" \
+  dialog-name="Desktop Environment" \
+  short-description="Niri: Sort and tidy up the workspaces" \
+  long-description="""
+Sort and tidy up the workspaces of Niri: Niri stacks the workspaces of a monitor on top of each other and leaves their order to you. With this option, the workspace you typed into last moves to the front, so that the ones you work in stay together and the ones you no longer use drift to the end. A lone tap of the Shift key counts as typing too, for a workspace that you only read in or use with the mouse.
+
+Workspaces marked with a star always come before the others: Mod+N names the focused workspace, and Mod+Shift+N puts a star in front of its name or takes it away (Mod is the Windows key). A marked workspace you type into becomes the last of the marked ones, any other one the first after them, so that the two you used last stand next to each other, one Mod+Page_Up or Mod+Page_Down apart.
+
+Named workspaces go away once they are empty. On its own, Niri keeps a workspace with a name forever, even without a window. With this option, a workspace whose last window you drag or move away loses its name at once, and Niri removes it; if the window goes to an empty workspace, the name goes along. A workspace whose last window is closed keeps its name for as long as it is shown, for a window you open there next, and loses it once you switch to another one. Mod+Ctrl+Shift+Page_Up and Mod+Ctrl+Shift+Page_Down move a column into a new workspace right above or below the current one. Mod+F1 lists these keys.
+
+How the sorting learns where you type: through Niri's accessibility interface, which is made for screen readers. For as long as you are logged in to Niri, it reports every key press to the program «/usr/lib/ditana/row-order.py», the passwords you type included. Of each key press, the program keeps only in which workspace something was typed. It does not store, log or pass on any key or character.
+
+Without this option, no program of Ditana follows your typing (a screen reader still may), the key bindings are Niri's own, Mod+Shift+N is not bound, and Niri keeps its named workspaces.
+""" \
+  spdx-identifiers="AGPL-3.0-or-later MIT" \
+  available="`install-niri`" \
+  default-value=#false {
+    files "/etc/skel/.config/niri/workspace-sorting.kdl" \
+          "/usr/lib/ditana/niri_state.py" \ // the module the helpers below have in common
+          "/usr/lib/ditana/named-workspaces.py" \
+          "/usr/lib/ditana/row-order.py" \
+          "/usr/lib/ditana/move-column.py"
+    arch-packages "python" \
+                  "python-jeepney" // row-order.py talks to niri's accessibility interface over D-Bus
+    \ // The key bindings in an included file replace those that config.kdl gave to the same keys before,
+    \ // so the line goes to the end.
+    early-chroot-script \
+      #"printf '%s\n' '' '// Sorts and tidies up the workspaces. Remove the next line to turn that off.' 'include "workspace-sorting.kdl"' >>/etc/skel/.config/niri/config.kdl"#
+  }

@@ -21,14 +21,16 @@
 
 # waybar-display-scale – sizes the bar of waybar based on the pixel density
 # and width in pixels of the largest connected display, and restarts waybar
-# when this changes either of its two configuration files.
+# when this changes one of its configuration files: config.jsonc, style.css
+# and, where niri is installed, niri.jsonc, which includes config.jsonc and
+# brings a taskbar of its own.
 #
 # Reads /var/cache/wayland-display-info/display-info (maintained by the
 # wayland-display-info service), which holds one line per display, formatted
 # as "OUTPUT_NAME DPI WIDTH_PX HEIGHT_PX", with the display having the
 # greatest physical diagonal appearing first. Acts only when the user has
-# both waybar configuration files present. Can be executed safely even if
-# waybar is not currently running.
+# both config.jsonc and style.css. Can be executed safely even if waybar is
+# not currently running.
 #
 # When invoked without arguments, the script applies the sizes and
 # subsequently monitors the file for modifications. Using the --once option
@@ -47,17 +49,36 @@ shopt -s nullglob
 DISPLAY_INFO=${DITANA_DISPLAY_INFO:-/var/cache/wayland-display-info/display-info}
 LAUNCH=${DITANA_LAUNCH_BIN:-/usr/lib/ditana/launch}
 WAYBAR_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/waybar/config.jsonc"
+WAYBAR_NIRI_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/waybar/niri.jsonc"
 WAYBAR_STYLE="${XDG_CONFIG_HOME:-$HOME/.config}/waybar/style.css"
 
 # The bar's height adapts to pixel density: REF_HEIGHT pixels at REF_DPI,
 # with SLOPE pixels added or subtracted per DPI. Launcher icons fill BG_RATIO
-# of the total height. REF_FONT is the font size specified in "* {" within
-# style.css by the skel template.
+# of the total height, and the icon of a window button under niri fills
+# BUTTON_RATIO of it: the padding and the border of the button need the rest,
+# or the bar would grow beyond its height. REF_FONT is the font size
+# specified in "* {" within style.css by the skel template.
 REF_DPI=141
 REF_HEIGHT=64
 SLOPE=0.4
 BG_RATIO=0.875
+BUTTON_RATIO=0.75
 REF_FONT=18
+
+# Under niri, the taskbar keeps room for TASKBAR_BUTTONS window buttons, each
+# as wide as its icon and BUTTON_FRAME pixels: the padding and the margin
+# that style.css gives .niri-window-buttons > button on either side.
+# niri_window_buttons 0.4.9 takes TASKBAR_EXTRA pixels more than its
+# buttons, however many there are (measured with the Adwaita and the Dracula
+# theme). Without them, four windows already overflow the room: the module
+# then shows its scroll arrows, which take room of their own, and where the
+# bar is crowded, GTK can put the taskbar behind the modules on the right.
+# The widths of the buttons in niri.jsonc stay as they are:
+# niri_window_buttons heeds them only with titles shown, and then they are
+# the user's.
+TASKBAR_BUTTONS=4
+BUTTON_FRAME=12
+TASKBAR_EXTRA=1
 
 # A full Ditana bar -- comprising the launchers, the modules positioned to the
 # right, and roughly six taskbar icons -- requires approximately
@@ -85,10 +106,11 @@ MIN_FIT=0.75
 compute_sizes() {
     # $1: DPI, $2: width in pixels, or the value is empty when
     # it is not known.
-    # Outputs: height icon_size bg_size min_width font_size
+    # Outputs: height icon_size bg_size min_width font_size button_icon taskbar_width
     awk -v d="$1" -v w="$2" -v rd="$REF_DPI" -v rh="$REF_HEIGHT" \
-        -v slope="$SLOPE" -v bgr="$BG_RATIO" -v rf="$REF_FONT" \
-        -v units="$REF_WIDTH_UNITS" -v minfit="$MIN_FIT" '
+        -v slope="$SLOPE" -v bgr="$BG_RATIO" -v btr="$BUTTON_RATIO" -v rf="$REF_FONT" \
+        -v units="$REF_WIDTH_UNITS" -v minfit="$MIN_FIT" \
+        -v buttons="$TASKBAR_BUTTONS" -v frame="$BUTTON_FRAME" -v extra="$TASKBAR_EXTRA" '
         BEGIN {
             h0 = rh + slope * (d - rd)
             fit = 1
@@ -98,8 +120,9 @@ compute_sizes() {
             h = h0 * fit
             b = bgr * h
             f = rf * fit
-            printf "%d %d %d %d %d\n",
-                int(h + 0.5), int(h + 0.5), int(b + 0.5), int(h + 0.5), int(f + 0.5)
+            bi = int(btr * h + 0.5)
+            printf "%d %d %d %d %d %d %d\n",
+                int(h + 0.5), int(h + 0.5), int(b + 0.5), int(h + 0.5), int(f + 0.5), bi, buttons * (bi + frame) + extra
         }'
 }
 
@@ -124,16 +147,26 @@ restart_waybar() {
         return
     fi
 
-    # Case 3: Fallback: Waybar is running manually / orphaned
-    if ! pgrep -x waybar >/dev/null; then
+    # Case 3: Fallback: Waybar is running manually / orphaned. Only a waybar
+    # of this user counts: another user who is logged in as well may run one,
+    # with a configuration of their own.
+    local pid
+    if ! pid=$(pgrep -u "$EUID" -o -x waybar); then
         log "waybar not running — skipping restart"
         return
     fi
 
+    # waybar comes back with the arguments it is running with. niri starts it
+    # with -c on niri.jsonc, and without them it would read config.jsonc, whose
+    # taskbar shows the windows of every workspace.
+    local -a command=()
+    mapfile -d '' -t command 2>/dev/null <"/proc/$pid/cmdline"
+    (( ${#command[@]} )) || command=(waybar)
+
     log "killing waybar"
     pkill -x waybar || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-        pgrep -x waybar >/dev/null || break
+        pgrep -u "$EUID" -x waybar >/dev/null || break
         sleep 0.1
     done
 
@@ -146,14 +179,14 @@ restart_waybar() {
     # and does not remain as an orphaned process in RAM.
     if command -v uwsm >/dev/null 2>&1 && uwsm check is-active 2>/dev/null; then
         log "respawning waybar via 'uwsm app -t service'"
-        uwsm app -t service -- waybar
+        uwsm app -t service -- "${command[@]}"
     else
         # Running `setsid` by itself would leave waybar and all processes
         # launched from its bar within the cgroup associated with this service,
         # meaning that halting the service would terminate them all. The `launch`
         # command grants waybar its own distinct scope.
         log "respawning waybar via launch (no uwsm session detected)"
-        "$LAUNCH" waybar </dev/null >/dev/null 2>&1
+        "$LAUNCH" "${command[@]}" </dev/null >/dev/null 2>&1
     fi
 }
 
@@ -177,18 +210,21 @@ patch_file() {
     return 0
 }
 
-scale_font() {
-    # $1: font size in px, $2: style.css
+scale_rules() {
+    # $1: font size in px, $2: min-width of the taskbar under niri in px;
+    # reads style.css on stdin
     #
     # Sets the pixel font size of the first "* {" rule, the one the skel opens
-    # style.css with, and of no other rule: launcher rules hide their labels
-    # using "font-size: 0;", while a font size assigned by the user to another
-    # rule remains unchanged. This also applies to a later "* {" rule, which
-    # is how a user keeps a font size of their own. The rules are found by
-    # their braces located outside of comments, not by lines: the skel's block
-    # comments begin their lines with " * ", and a rule might occupy the same
-    # line as the following one.
-    awk -v px="$1" '
+    # style.css with, and the pixel min-width of the first
+    # ".modules-center scrolledwindow {" rule, the room the skel keeps for
+    # window buttons under niri, and of no other rule: launcher rules hide
+    # their labels using "font-size: 0;", while a font size assigned by the
+    # user to another rule remains unchanged. This also applies to a later
+    # "* {" rule, which is how a user keeps a font size of their own. The
+    # rules are found by their braces located outside of comments, not by
+    # lines: the skel's block comments begin their lines with " * ", and a
+    # rule might occupy the same line as the following one.
+    awk -v font="$1" -v taskbar="$2" '
         {
             out = ""
             i = 1
@@ -201,15 +237,20 @@ scale_font() {
                 }
                 if (two == "/*") { in_comment = 1; out = out two; i += 2; continue }
                 if (rule == 1 && match(substr($0, i), /^font-size: [0-9]+px/)) {
-                    out = out "font-size: " px "px"; i += RLENGTH; continue
+                    out = out "font-size: " font "px"; i += RLENGTH; continue
+                }
+                if (bar == 1 && match(substr($0, i), /^min-width: [0-9]+px/)) {
+                    out = out "min-width: " taskbar "px"; i += RLENGTH; continue
                 }
                 c = substr($0, i, 1)
                 if (c == "{") {
                     if (depth == 0 && rule == 0 && selector ~ /^[ \t]*[*][ \t]*$/) rule = 1
+                    if (depth == 0 && bar == 0 && selector ~ /^[ \t]*[.]modules-center[ \t]+scrolledwindow[ \t]*$/) bar = 1
                     depth++; selector = ""
                 } else if (c == "}") {
                     if (depth > 0) depth--
                     if (depth == 0 && rule == 1) rule = 2
+                    if (depth == 0 && bar == 1) bar = 2
                     selector = ""
                 } else if (c == ";") {
                     selector = ""
@@ -220,8 +261,24 @@ scale_font() {
             }
             if (depth == 0) selector = selector " "
             print out
-        }' "$2"
+        }'
 }
+
+scale_style() (
+    # $1: background size and $2: min-width of the launchers, $3: font size
+    # of "* {", $4: min-width of the taskbar under niri, all in px; $5:
+    # style.css
+    #
+    # background-size and min-width appear in the rules of the launchers and
+    # in the rule that keeps room for the taskbar under niri, so sed sets
+    # every one of them for the launchers, and scale_rules then sets the
+    # taskbar's, by the rule it stands in. Both work on one copy, which
+    # patch_file compares with the file: a run that leaves the taskbar as it
+    # was changes nothing.
+    set -o pipefail
+    sed -e "s/background-size: [0-9]\+px [0-9]\+px/background-size: $1px $1px/g" \
+        -e "s/min-width: [0-9]\+px/min-width: $2px/g" "$5" | scale_rules "$3" "$4"
+)
 
 apply_scale() {
     [[ -r "$DISPLAY_INFO" ]] || { log "no display-info file yet"; return 0; }
@@ -244,9 +301,9 @@ apply_scale() {
         width=
     fi
 
-    local height icon_size bg_size min_width font_size
-    read -r height icon_size bg_size min_width font_size < <(compute_sizes "$dpi" "$width")
-    log "dpi=$dpi width=${width:-unknown} → height=$height, icon=$icon_size, bg=$bg_size, min-width=$min_width, font=$font_size"
+    local height icon_size bg_size min_width font_size button_icon taskbar_width
+    read -r height icon_size bg_size min_width font_size button_icon taskbar_width < <(compute_sizes "$dpi" "$width")
+    log "dpi=$dpi width=${width:-unknown} → height=$height, icon=$icon_size, bg=$bg_size, min-width=$min_width, font=$font_size, window buttons=$button_icon, taskbar=$taskbar_width"
     local changed=0 rc
 
     # config.jsonc: patch top-level "height" and "icon-size" scoped to
@@ -258,16 +315,19 @@ apply_scale() {
     [[ $rc -eq 0 ]] && changed=1
     [[ $rc -eq 1 ]] && { log "failed to patch $WAYBAR_CONFIG"; return 1; }
 
-    # style.css: background-size and min-width only appear in start-bar
-    # button rules, so global replacement is safe.
-    patch_file "$WAYBAR_STYLE" sed \
-        -e "s/background-size: [0-9]\+px [0-9]\+px/background-size: ${bg_size}px ${bg_size}px/g" \
-        -e "s/min-width: [0-9]\+px/min-width: ${min_width}px/g"
-    rc=$?
-    [[ $rc -eq 0 ]] && changed=1
-    [[ $rc -eq 1 ]] && { log "failed to patch $WAYBAR_STYLE"; return 1; }
+    # niri.jsonc: the icons of the window buttons, which take the place of
+    # wlr/taskbar under niri. The file is there only where niri is installed.
+    if [[ -f "$WAYBAR_NIRI_CONFIG" ]]; then
+        patch_file "$WAYBAR_NIRI_CONFIG" sed \
+            -e "/\"cffi\/niri_window_buttons\": {/,/^  }/ s/\"icon_size\": [0-9]\+,/\"icon_size\": ${button_icon},/"
+        rc=$?
+        [[ $rc -eq 0 ]] && changed=1
+        [[ $rc -eq 1 ]] && { log "failed to patch $WAYBAR_NIRI_CONFIG"; return 1; }
+    fi
 
-    patch_file "$WAYBAR_STYLE" scale_font "$font_size"
+    # style.css: the launchers, the font of "* {" and the room for the
+    # taskbar under niri (see scale_style).
+    patch_file "$WAYBAR_STYLE" scale_style "$bg_size" "$min_width" "$font_size" "$taskbar_width"
     rc=$?
     [[ $rc -eq 0 ]] && changed=1
     [[ $rc -eq 1 ]] && { log "failed to patch $WAYBAR_STYLE"; return 1; }

@@ -1,0 +1,76 @@
+// Keeps the workspaces sorted and tidies them up.
+//
+// The Ditana installer adds the line that includes this file to the end of
+// config.kdl if "Niri: Sort and tidy up the workspaces" is selected. The key
+// bindings below replace those that config.kdl gives to the same keys. To
+// turn all of this off, remove that line and log in again.
+
+// Takes the name off a workspace once it is empty. niri keeps a workspace
+// with a name forever, even without a window, and removes one without a name.
+spawn-at-startup "systemd-cat" "-t" "named-workspaces" "/usr/lib/ditana/named-workspaces.py"
+
+// Keeps the workspaces sorted by where you typed last, those marked with ★
+// first. niri's accessibility interface reports every key press to this
+// program, passwords included; all it keeps of one is in which workspace
+// something was typed, neither the key nor the character.
+spawn-at-startup "systemd-cat" "-t" "row-order" "/usr/lib/ditana/row-order.py"
+
+hotkey-overlay {
+    // The list of hotkeys would show niri's own "Move Column to Workspace Up"
+    // and "Down" as not bound, since their keys start a program below. The
+    // titles of those keys take their place.
+    hide-not-bound
+}
+
+binds {
+    // Marks the focused workspace with a ★ in front of its name, which keeps
+    // it among the first ones, or takes the mark away. Mod+N names a
+    // workspace.
+    Mod+Shift+N repeat=false hotkey-overlay-title="Sort the Workspace First: Add or Remove ★" { spawn "/usr/lib/ditana/row-order.py" "toggle-priority"; }
+
+    // Moves the focused column into a new workspace right above or below the
+    // current one, through move-column.py like the moves below: a column that
+    // was the last one of a named workspace takes the name along.
+    Mod+Ctrl+Shift+Page_Up   repeat=false hotkey-overlay-title="Move Column to a New Workspace Above" { spawn "/usr/lib/ditana/move-column.py" "move-column-to-new-workspace-above"; }
+    Mod+Ctrl+Shift+Page_Down repeat=false hotkey-overlay-title="Move Column to a New Workspace Below" { spawn "/usr/lib/ditana/move-column.py" "move-column-to-new-workspace-below"; }
+    Mod+Ctrl+Shift+I         repeat=false { spawn "/usr/lib/ditana/move-column.py" "move-column-to-new-workspace-above"; }
+    Mod+Ctrl+Shift+U         repeat=false { spawn "/usr/lib/ditana/move-column.py" "move-column-to-new-workspace-below"; }
+
+    // Every move to another workspace or monitor goes through move-column.py,
+    // which runs the action that config.kdl binds to the same key. If that
+    // takes the last window out of a named workspace, the name goes along to
+    // a workspace that was empty before, or else goes away, and niri removes
+    // the workspace that was left. The same works for other actions, such as
+    // "move-window-to-workspace-down" for a single window.
+    //
+    // Each of these starts a program, so holding the key down does not repeat
+    // them.
+    Mod+Ctrl+Page_Down repeat=false hotkey-overlay-title="Move Column to Workspace Down" { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace-down"; }
+    Mod+Ctrl+Page_Up   repeat=false hotkey-overlay-title="Move Column to Workspace Up" { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace-up"; }
+    Mod+Ctrl+U         repeat=false { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace-down"; }
+    Mod+Ctrl+I         repeat=false { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace-up"; }
+
+    Mod+Ctrl+WheelScrollDown cooldown-ms=150 { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace-down"; }
+    Mod+Ctrl+WheelScrollUp   cooldown-ms=150 { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace-up"; }
+
+    // The list of hotkeys leaves out the keys below, as it does without this
+    // file.
+    Mod+Ctrl+1 repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace" "1"; }
+    Mod+Ctrl+2 repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace" "2"; }
+    Mod+Ctrl+3 repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace" "3"; }
+    Mod+Ctrl+4 repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace" "4"; }
+    Mod+Ctrl+5 repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace" "5"; }
+    Mod+Ctrl+6 repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace" "6"; }
+    Mod+Ctrl+7 repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace" "7"; }
+    Mod+Ctrl+8 repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace" "8"; }
+    Mod+Ctrl+9 repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-workspace" "9"; }
+
+    Mod+Shift+Ctrl+Left  repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-monitor-left"; }
+    Mod+Shift+Ctrl+Down  repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-monitor-down"; }
+    Mod+Shift+Ctrl+Up    repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-monitor-up"; }
+    Mod+Shift+Ctrl+Right repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-monitor-right"; }
+    Mod+Shift+Ctrl+H     repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-monitor-left"; }
+    Mod+Shift+Ctrl+J     repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-monitor-down"; }
+    Mod+Shift+Ctrl+K     repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-monitor-up"; }
+    Mod+Shift+Ctrl+L     repeat=false hotkey-overlay-title=null { spawn "/usr/lib/ditana/move-column.py" "move-column-to-monitor-right"; }
+}
