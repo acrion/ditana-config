@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026 acrion innovations GmbH
+# Authors: Stefan Zipproth, s.zipproth@acrion.ch
+#
+# This file is part of ditana-config, see https://github.com/acrion/ditana-config
+#
+# ditana-config is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# ditana-config is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with ditana-config. If not, see <https://www.gnu.org/licenses/>.
+
+# Shows a desktop notification with the title TITLE and the text TEXT to every
+# user who is logged in at a desktop. It is meant for programs that run as root
+# and have something to tell whoever works at the computer, such as the
+# Timeshift hooks for /boot in /etc/timeshift, whose output Timeshift shows in
+# a terminal at most, and writes to no log.
+#
+# A user is logged in at a desktop where logind holds a session of that user
+# whose type is graphical (wayland, x11 or mir), whose class is user, and which
+# is not closing. That leaves out the greeter, whose session has the class
+# greeter, the session of the user's service manager, a login on a text console
+# or over ssh, and the session of a user who has logged out while some of its
+# processes still run. Each user gets the notification once, however many such
+# sessions the user holds: they share one session bus.
+#
+# notify-send runs with the uid, the primary group and the supplementary groups
+# of the user, through setpriv, which leaves PAM out, so that no further
+# session is opened, and talks to the session bus of the user at
+# /run/user/UID/bus, where the notification daemon of the desktop listens or
+# D-Bus starts it. It gets nothing of its caller, who runs as root, but stderr,
+# for the line saying why a notification failed: no other file descriptor,
+# stdin and stdout from /dev/null, / as its working directory, and an
+# environment of its own making. The user's other processes may be allowed to
+# trace a process of the user, and with it whatever it holds.
+#
+# The notification is critical, which the specification of desktop
+# notifications keeps for what the user will most likely want to know, and asks
+# not to expire (--expire-time=0), so that it is still on screen when the user
+# looks: COSMIC hides one that does not ask so after a few seconds, critical or
+# not.
+#
+# mako and xfce4-notifyd read the text of a notification as Pango markup, in
+# which & begins an entity and < a tag, so that notify-desktop passes on & as
+# &amp;, < as &lt; and > as &gt;, and they show the text as it stands.
+# cosmic-notifications 1.12 reads the tags but not the entities, although it
+# announces body-markup, and shows &amp; as it is written. The title is plain
+# text to every notification daemon, and stays as it is.
+#
+# notify-desktop takes 10 seconds at most altogether: whatever it asks logind,
+# the user database and the session bus of each user gets the time that is left
+# of them, so that one that does not answer holds up the caller no longer than
+# that, however many users are at a desktop.
+#
+# Where nobody is logged in at a desktop, as in the rescue system of the
+# installation medium, it does nothing and ends with 0, also where logind
+# cannot be asked or does not answer in time. It ends with 1 where the
+# notification did not reach a user, once it has tried every other one, or
+# where no time was left for that user, with a line on stderr for each, and
+# with 2 where it is not called with a title and a text. A caller whose own
+# status must not depend on a notification leaves this status aside.
+
+set -u
+
+if (( $# != 2 )); then
+    printf 'usage: %s TITLE TEXT\n' "${0##*/}" >&2
+    exit 2
+fi
+title=$1
+# The replacements stand in quotes: from bash 5.2 on, an unquoted & in a
+# replacement stands for what the pattern matched.
+text=${2//'&'/'&amp;'}
+text=${text//'<'/'&lt;'}
+text=${text//'>'/'&gt;'}
+
+# The moment by which notify-desktop is done, in microseconds since the epoch.
+deadline=$(( ${EPOCHREALTIME//[!0-9]/} + 10000000 ))
+
+# «bounded COMMAND [ARGUMENT]...» runs COMMAND through timeout, with the time
+# that is left until the deadline, and ends with 124, as timeout does once the
+# time is up, without running it where none is left: timeout takes a duration
+# of 0 for no limit at all.
+bounded() {
+    local left fraction
+    left=$(( deadline - ${EPOCHREALTIME//[!0-9]/} ))
+    (( left > 0 )) || return 124
+    printf -v fraction '%06d' "$(( left % 1000000 ))"
+    timeout "$(( left / 1000000 )).$fraction" "$@"
+}
+
+# The uids of the users logged in at a desktop, as the keys.
+declare -A users=()
+while read -r session _; do
+    type='' class='' state='' uid=''
+    while IFS='=' read -r key value; do
+        case $key in
+            Type) type=$value ;;
+            Class) class=$value ;;
+            State) state=$value ;;
+            User) uid=$value ;;
+        esac
+    done < <(bounded loginctl show-session --property=Type --property=Class --property=State --property=User \
+                 -- "$session" 2>/dev/null)
+    if [[ $type =~ ^(wayland|x11|mir)$ && $class == user && $state != closing && $uid =~ ^[0-9]+$ ]]; then
+        users[$uid]=1
+    fi
+done < <(bounded loginctl list-sessions --no-legend 2>/dev/null)
+
+status=0
+for uid in "${!users[@]}"; do
+    name='' gid=''
+    IFS=: read -r name _ _ gid _ < <(bounded getent passwd "$uid")
+    # The subshell closes every file descriptor from 3 on before it starts
+    # notify-send, as the caller may hold any of them open; the one that the
+    # glob reads /proc/self/fd through is closed again by then.
+    if [[ ! $gid =~ ^[0-9]+$ ]] || ! (
+        cd / || exit
+        shopt -s nullglob
+        for fd in /proc/self/fd/*; do
+            fd=${fd##*/}
+            if (( fd > 2 )) && [[ -e /proc/self/fd/$fd ]]; then
+                exec {fd}>&-
+            fi
+        done
+        bounded setpriv --reuid="$uid" --regid="$gid" --init-groups -- \
+            env -i PATH="$PATH" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+            notify-send --app-name=Ditana --icon=dialog-warning --urgency=critical --expire-time=0 \
+                -- "$title" "$text" </dev/null >/dev/null
+    ); then
+        printf '%s: the notification did not reach %s.\n' "${0##*/}" "${name:-the user with the uid $uid}" >&2
+        status=1
+    fi
+done
+exit "$status"

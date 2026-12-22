@@ -61,12 +61,35 @@
 # the next reboot would copy the wrong one into that snapshot. The restored
 # system may have no modules for the kernel in /boot then. Restoring the same
 # snapshot again before the next reboot, with room on the disk by then, makes
-# the copy and writes /boot back.
+# the copy and writes /boot back. Undoing the restore instead, by restoring
+# "Before restoring ..." itself, finds no copy there and leaves /boot as it is,
+# which still belongs to that system.
 #
 # Where the restored system has no modules for the kernel in /boot and does not
 # start, the rescue system of the installation medium repairs it from Ditana
 # 0.9.5 on. An older medium, whose installer installs these hooks as well,
 # offers a restore and a shell there.
+#
+# Where Timeshift restored the system that runs, a copy into "Before restoring
+# ..." that fails and a snapshot without a copy leave /boot as it is, with a
+# system that may not start after the next reboot, and so does a /boot that
+# could not be written back. The line saying so goes to a terminal at most:
+# Timeshift writes the output of its hooks to no log, and whoever restored from
+# Timeshift's window would see nothing of it. In these three cases the hook
+# writes that line to the journal as well, as ditana-boot, with the priority
+# err, or warning for a snapshot without a copy, and shows every user logged
+# in at a desktop a notification through /usr/lib/ditana/notify-desktop, which
+# begins with what to do and points to the journal for the line: mako, the
+# notification daemon of niri and Wayfire, shows three lines of a
+# notification, and the line would not fit. That is the one notification of
+# the restore: the backup hook, which it runs for "Before restoring ...", gets
+# DITANA_BOOT_NO_NOTIFICATION and shows none where its copy fails. A restore
+# that goes as it should shows none, and neither does one that undoes a
+# restore whose copy into "Before restoring ..." failed: that snapshot holds
+# no copy then, but /boot still belongs to it, and the hook says so on stdout
+# alone. In the rescue system of the installation medium, which has no
+# journal, the line stands in the terminal alone: the hook keeps systemd-cat
+# from adding a line of its own there, saying that it found no journal.
 #
 # Nothing happens for a restore in rsync mode, which restores /boot along with
 # the rest and names no snapshot in TS_SNAPSHOT_PATH, nor where /boot is no
@@ -74,10 +97,11 @@
 #
 # It ends with status 1 where it could not copy /boot into "Before restoring
 # ..." or not write /boot back, or where Timeshift did not put the copy of @ in
-# place; run-parts reports that, and Timeshift goes on regardless.
+# place, whether a notification arrived or not; run-parts reports that, and
+# Timeshift goes on regardless.
 #
-# DITANA_ROOT is prefixed to /boot, to /etc and to /, enabling tests to direct
-# the script toward a directory of their choosing.
+# DITANA_ROOT is prefixed to /boot, to /etc, to /usr/lib/ditana and to /,
+# enabling tests to direct the script toward a directory of their choosing.
 
 set -uo pipefail
 
@@ -92,6 +116,20 @@ complain() {
     printf '%s: %s\n' "${0##*/}" "$1" >&2
 }
 
+# «alert PRIORITY MESSAGE ACTION» says MESSAGE, on stderr for the priority err
+# and on stdout for warning, writes it to the journal with that priority, as
+# ditana-boot, and shows every user logged in at a desktop a notification that
+# begins with ACTION, what to do, and points to the journal for MESSAGE.
+alert() {
+    if [[ $1 == err ]]; then
+        complain "$2"
+    else
+        say "$2"
+    fi
+    printf '%s\n' "$2" | systemd-cat -t ditana-boot -p "$1" 2>/dev/null
+    "$root/usr/lib/ditana/notify-desktop" "Timeshift: /boot" "$3"$'\n'"Details: journalctl -t ditana-boot"
+}
+
 # Prints the field FIELD, such as "UUID" or "Parent UUID", of the subvolume at
 # PATH, as «btrfs subvolume show PATH» gives it, or nothing where PATH is no
 # subvolume.
@@ -100,7 +138,8 @@ subvolume_field() {
 }
 
 # Where to turn when the restored system does not start, whichever medium is at
-# hand.
+# hand, and what a notification says of it.
+rescue_action="If the system does not start, use the Ditana rescue system."
 rescue="Should the restored system not start, the rescue system of the installation medium helps: from Ditana 0.9.5 on it repairs a kernel without modules, while an older medium offers a restore and a shell there."
 
 [[ -n $snapshot && -d $snapshot/@ ]] || exit 0
@@ -123,13 +162,19 @@ if [[ -z $before ]]; then
 fi
 
 if [[ $before != "$snapshot" && ! -e $before/boot ]] \
-        && ! TS_SNAPSHOT_PATH=$before "$root/etc/timeshift/backup-hooks.d/ditana-boot"; then
-    complain "writing /boot back now would lose the /boot that belongs to the snapshot ${before##*/}: leaving /boot as it is. The restored system may have no modules for the kernel there, so before restarting, make room on the disk and restore the snapshot ${snapshot##*/} once more."
+        && ! TS_SNAPSHOT_PATH=$before DITANA_BOOT_NO_NOTIFICATION=1 "$root/etc/timeshift/backup-hooks.d/ditana-boot"; then
+    alert err "writing /boot back now would lose the /boot that belongs to the snapshot ${before##*/}: leaving /boot as it is. The restored system may have no modules for the kernel there, so before restarting, make room on the disk and restore the snapshot ${snapshot##*/} once more." \
+        "Make room on the disk and redo the restore before restarting."
     exit 1
 fi
 
 if [[ ! -d $snapshot/boot ]]; then
-    say "the snapshot ${snapshot##*/} holds no copy of /boot, as one taken before Ditana copied /boot into its snapshots, or one whose copy failed: leaving /boot as it is. $rescue"
+    if [[ $before == "$snapshot" ]]; then
+        say "the snapshot ${snapshot##*/} holds the system mounted at /, and /boot still belongs to it: leaving /boot as it is."
+        exit 0
+    fi
+    alert warning "the snapshot ${snapshot##*/} holds no copy of /boot, as one taken before Ditana copied /boot into its snapshots, or one whose copy failed: leaving /boot as it is. $rescue" \
+        "$rescue_action"
     exit 0
 fi
 
@@ -145,7 +190,8 @@ fi
 # environment block, for one, always has the same size.
 if ! rsync -aH --numeric-ids --one-file-system --delete --checksum --exclude=/efi -- \
         "$snapshot/boot/" "$root/boot/"; then
-    complain "could not write /boot back from the snapshot ${snapshot##*/}, so it may hold parts of both now. $rescue"
+    alert err "could not write /boot back from the snapshot ${snapshot##*/}, so it may hold parts of both now. $rescue" \
+        "$rescue_action"
     exit 1
 fi
 say "wrote /boot back as it was when the snapshot ${snapshot##*/} was taken."

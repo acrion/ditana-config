@@ -47,11 +47,31 @@
 # mode, which copies /boot along with the rest, nor where /boot is no mount
 # point of its own and @ holds it already.
 #
-# It ends with status 1 where it could not copy /boot; run-parts reports that,
-# and Timeshift goes on regardless.
+# Where it could not copy /boot, it says so on stderr, which Timeshift shows in
+# a terminal at most, and writes to no log. Whoever took the snapshot from
+# Timeshift's window, or had it taken on a schedule or before an update, would
+# otherwise learn of it only when restoring that snapshot, when the /boot of
+# that time is gone, so the hook writes that line to the journal as well, as
+# ditana-boot with the priority err, and shows every user logged in at a
+# desktop a notification through /usr/lib/ditana/notify-desktop. The
+# notification says what to do, make room on the disk and take a new snapshot,
+# as Timeshift reports right after it that the snapshot is saved, and points to
+# the journal for the line: mako, the notification daemon of niri and Wayfire,
+# shows three lines of a notification, and the line would not fit. In the
+# rescue system of the installation medium, which has no journal, the line
+# stands in the terminal alone: the hook keeps systemd-cat from adding a line
+# of its own there, saying that it found no journal.
 #
-# DITANA_ROOT is prefixed to /boot, enabling tests to direct the script toward
-# a directory of their choosing.
+# The restore hook, which runs this hook for the snapshot that Timeshift takes
+# before each restore, shows a notification of its own where that copy fails,
+# one that says what to do then, and sets DITANA_BOOT_NO_NOTIFICATION, so that
+# this hook shows none: a restore shows one notification at most.
+#
+# It ends with status 1 where it could not copy /boot, whether the notification
+# arrived or not; run-parts reports that, and Timeshift goes on regardless.
+#
+# DITANA_ROOT is prefixed to /boot and to /usr/lib/ditana/notify-desktop,
+# enabling tests to direct the script toward a directory of their choosing.
 
 set -uo pipefail
 
@@ -69,6 +89,11 @@ if rsync -aH --numeric-ids --one-file-system --exclude=/efi -- "$root/boot/" "$c
     exit 0
 fi
 rm -rf -- "$copy.partial"
-printf '%s: could not copy /boot into the snapshot %s: restoring that snapshot will leave /boot as it is then.\n' \
-    "${0##*/}" "${snapshot##*/}" >&2
+message="could not copy /boot into the snapshot ${snapshot##*/}: restoring that snapshot will leave /boot as it is then."
+printf '%s: %s\n' "${0##*/}" "$message" >&2
+printf '%s\n' "$message" | systemd-cat -t ditana-boot -p err 2>/dev/null
+if [[ -z ${DITANA_BOOT_NO_NOTIFICATION:-} ]]; then
+    "$root/usr/lib/ditana/notify-desktop" "Timeshift: /boot" \
+        "Make room on the disk and take a new snapshot: this one lacks /boot."$'\n'"Details: journalctl -t ditana-boot"
+fi
 exit 1

@@ -22,6 +22,7 @@ import sys
 import shutil
 import tarfile
 import tempfile
+import textwrap
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -8297,6 +8298,522 @@ if zpool_errors:
     errors = True
 
 # ---------------------------------------------------------------------------
+# /usr/lib/ditana/notify-desktop, which shows a notification to every user
+# logged in at a desktop, for programs that run as root, such as the Timeshift
+# hooks for /boot below.
+#
+# The checks run it with stand-ins for loginctl, getent, setpriv, timeout and
+# notify-send on a PATH that holds nothing else but bash and env, so that no
+# check can reach logind, a session bus or a desktop of the machine that runs
+# them. The stand-ins find the scenario, and write down what they are asked,
+# in the directory they lie in: notify-desktop runs notify-send with an
+# environment of its own making, which holds nothing of the check. They run it
+# as a caller running as root might, with things of its own that are not to
+# reach notify-send: a file open beyond stderr, a file as stdin and a pipe as
+# stdout, a working directory, and a variable in the environment.
+# ---------------------------------------------------------------------------
+
+NOTIFY_DESKTOP = '/usr/lib/ditana/notify-desktop'
+
+# The longest that a run of notify-desktop may take, in seconds, as its comment
+# promises: whatever it asks logind, the user database and a session bus gets
+# the time that is left of that, so that a session bus that does not answer
+# holds up the caller, a Timeshift hook among them, no longer than that,
+# however many users are at a desktop.
+NOTIFY_DESKTOP_LIMIT = 10
+
+# What the stand-in for timeout gives a call at most, in place of the duration
+# it is asked for, so that the check of a session bus that does not answer
+# waits that long and no longer; how much later than NOTIFY_DESKTOP_LIMIT
+# seconds after the start of a run a check lets a call end, for the time that
+# starting notify-desktop and a stand-in takes; and how long a run may take
+# before a check considers it stalled.
+NOTIFY_DESKTOP_SHORT_TIMEOUT = 2
+NOTIFY_DESKTOP_SLACK = 1
+NOTIFY_DESKTOP_RUN_TIMEOUT = 30
+
+# The variable in the environment of the caller that is not to reach
+# notify-send.
+NOTIFY_CALLER_VARIABLE = 'DITANA_CHECK_CALLER'
+
+# What the stand-ins have in common: where they lie, and the scenario there;
+# how a stand-in refuses a call it does not expect, with status 2, writing the
+# call down in stray.log; and how one writes down its call in calls.log, with
+# whether it runs under timeout, as the child of a process of that name.
+NOTIFY_STAND_IN_PREAMBLE = r'''#!PYTHON -IS
+import json, os, re, sys, time
+
+here = os.path.dirname(os.path.abspath(sys.argv[0]))
+args = sys.argv[1:]
+with open(os.path.join(here, "scenario.json")) as f:
+    scenario = json.load(f)
+
+
+def refuse():
+    with open(os.path.join(here, "stray.log"), "a") as f:
+        f.write(json.dumps([os.path.basename(sys.argv[0])] + args) + "\n")
+    print(f"stand-in: unexpected arguments {args}", file=sys.stderr)
+    sys.exit(2)
+
+
+def log_call():
+    try:
+        with open(f"/proc/{os.getppid()}/comm") as f:
+            parent = f.read().strip()
+    except OSError:
+        parent = None
+    with open(os.path.join(here, "calls.log"), "a") as f:
+        f.write(json.dumps({"name": os.path.basename(sys.argv[0]), "args": args,
+                            "bounded": parent == "timeout"}) + "\n")
+
+
+'''
+
+# The stand-in for loginctl. «loginctl list-sessions --no-legend» lists the
+# sessions of the scenario in the columns of systemd 262, right-aligned as
+# there; «loginctl show-session [--property=NAME | -p NAME]... [--] ID» prints
+# NAME=VALUE for each property asked for, in an order of its own, as loginctl
+# prints them in the order of the bus and not of its arguments, and fails as
+# loginctl does for a session that it does not know. Where the sessions of the
+# scenario are None, logind cannot be reached, and every call fails as loginctl
+# does without a system bus.
+LOGINCTL_STAND_IN = NOTIFY_STAND_IN_PREAMBLE + r'''
+log_call()
+sessions = scenario["sessions"]
+if args == ["list-sessions", "--no-legend"]:
+    if sessions is None:
+        print("Failed to connect to system scope bus via local transport: No such file or directory",
+              file=sys.stderr)
+        sys.exit(1)
+    for session, properties in sessions.items():
+        print(f"{session:>7} {properties['User']:>4} {properties['Name']} {properties.get('Seat', '-')} 4242 "
+              f"{properties['Class']} {properties.get('TTY', '-')} no -")
+    sys.exit(0)
+if args[:1] != ["show-session"]:
+    refuse()
+wanted, rest = [], args[1:]
+while rest and rest[0].startswith("-"):
+    option = rest.pop(0)
+    if option == "--":
+        break
+    if option.startswith("--property="):
+        wanted.append(option.split("=", 1)[1])
+    elif option in ("-p", "--property") and rest:
+        wanted.append(rest.pop(0))
+    else:
+        refuse()
+if len(rest) != 1:
+    refuse()
+if sessions is None:
+    print("Failed to connect to system scope bus via local transport: No such file or directory", file=sys.stderr)
+    sys.exit(1)
+if rest[0] not in sessions:
+    print(f"Failed to get session path: No session '{rest[0]}' known", file=sys.stderr)
+    sys.exit(1)
+for name, value in sorted(sessions[rest[0]].items(), reverse=True):
+    if not wanted or name in wanted:
+        print(f"{name}={value}")
+'''
+
+# The stand-in for getent: «getent passwd UID» prints the line of /etc/passwd
+# of a user of the scenario, and ends with 2, as getent does, for a uid that
+# no user has.
+GETENT_STAND_IN = NOTIFY_STAND_IN_PREAMBLE + r'''
+log_call()
+if len(args) != 2 or args[0] != "passwd":
+    refuse()
+if args[1] not in scenario["users"]:
+    sys.exit(2)
+name, gid = scenario["users"][args[1]]
+print(f"{name}:x:{args[1]}:{gid}::/home/{name}:/bin/bash")
+'''
+
+# The stand-in for setpriv: it takes --reuid and --regid, with their value
+# after = or as the next argument, and --init-groups; writes down which of them
+# it got, in identity-PID.json beside it, for the process that it hands over
+# to the rest of its arguments, as setpriv does, so that timeout reaches that
+# process; and refuses any other option, or a call without a program.
+SETPRIV_STAND_IN = NOTIFY_STAND_IN_PREAMBLE + r'''
+identity, rest = {}, list(args)
+while rest and rest[0].startswith("-"):
+    option = rest.pop(0)
+    if option == "--":
+        break
+    name, _, value = option.partition("=")
+    if name in ("--reuid", "--regid"):
+        identity[name[2:]] = value or (rest.pop(0) if rest else refuse())
+    elif option == "--init-groups":
+        identity["init-groups"] = True
+    else:
+        refuse()
+if not rest:
+    refuse()
+with open(os.path.join(here, f"identity-{os.getpid()}.json"), "w") as f:
+    json.dump(identity, f)
+os.execvp(rest[0], rest)
+'''
+
+# The stand-in for timeout: it writes down the duration it is asked for, in
+# seconds, when it is asked, and for which program, in timeout.log beside it,
+# and runs the real timeout with that duration, or NOTIFY_DESKTOP_SHORT_TIMEOUT
+# seconds where it is longer. It refuses an option before the duration, and a
+# duration of 0, which timeout takes for no limit at all.
+TIMEOUT_STAND_IN = NOTIFY_STAND_IN_PREAMBLE + r'''
+seconds = re.fullmatch(r"(\d+(?:\.\d+)?)s?", args[0]) if len(args) > 1 else None
+if seconds is None or float(seconds.group(1)) <= 0:
+    refuse()
+duration = float(seconds.group(1))
+with open(os.path.join(here, "timeout.log"), "a") as f:
+    f.write(json.dumps({"duration": duration, "at": time.monotonic(), "program": args[1]}) + "\n")
+os.execv("REAL_TIMEOUT", ["timeout", str(min(duration, SHORT_TIMEOUT))] + args[1:])
+'''
+
+# The stand-in for notify-send: it writes down its arguments, the identity
+# that setpriv gave its process, None where it runs as whoever called it, the
+# session bus it would talk to, and what it got from whoever started it: the
+# file descriptors it holds, what stdin and stdout are, its working directory
+# and the names in its environment; one JSON object per call in
+# notify-send.log beside it. For a uid that the scenario lists in "failing" it
+# fails as notify-send does where no notification daemon can be started; for
+# one in "hanging" it waits a minute first, as where the session bus does not
+# answer.
+NOTIFY_SEND_STAND_IN = NOTIFY_STAND_IN_PREAMBLE + r'''
+held = sorted(int(fd) for fd in os.listdir("/proc/self/fd") if os.path.exists(f"/proc/self/fd/{fd}"))
+
+
+def target(fd):
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+
+
+log_call()
+try:
+    with open(os.path.join(here, f"identity-{os.getpid()}.json")) as f:
+        identity = json.load(f)
+except FileNotFoundError:
+    identity = None
+with open(os.path.join(here, "notify-send.log"), "a") as f:
+    f.write(json.dumps({"argv": args, "identity": identity, "bus": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
+                        "fds": held, "stdin": target(0), "stdout": target(1), "cwd": os.getcwd(),
+                        "environment": sorted(os.environ)}) + "\n")
+uid = identity.get("reuid") if identity else None
+if uid in scenario["hanging"]:
+    time.sleep(60)
+if uid in scenario["failing"]:
+    print("Failed to show notification: GDBus.Error:org.freedesktop.DBus.Error.NameHasNoOwner: "
+          "Could not activate remote peer 'org.freedesktop.Notifications': unit failed", file=sys.stderr)
+    sys.exit(1)
+'''
+
+# The users of the scenarios, by uid: their names and their primary groups. The
+# primary group of alice is users, not a group of her own, so that a check can
+# tell the one from the uid. 967 stands for the account that greetd runs its
+# greeter as, whose uid the installation assigns.
+NOTIFY_USERS = {
+    "1000": ["operator", "1000"],
+    "1001": ["alice", "100"],
+    "1002": ["bob", "1002"],
+    "1003": ["carol", "1003"],
+    "1004": ["dave", "1004"],
+    "967": ["greeter", "967"],
+}
+
+# The sessions of the scenarios, as logind holds them. operator works at a
+# Wayland desktop and has the session of his service manager besides, which
+# systemd 256 and later list; alice is logged in at an X11 desktop on another
+# virtual terminal, so that her session is online but not active; dave holds
+# two Wayland sessions.
+DESKTOP_SESSIONS = {
+    "1": {"User": 1000, "Name": "operator", "Class": "manager", "Type": "unspecified", "State": "active"},
+    "3": {"User": 1000, "Name": "operator", "Class": "user", "Type": "wayland", "State": "active",
+          "Seat": "seat0", "TTY": "tty1"},
+    "4": {"User": 1001, "Name": "alice", "Class": "user", "Type": "x11", "State": "online", "Seat": "seat0",
+          "TTY": "tty2"},
+    "7": {"User": 1004, "Name": "dave", "Class": "user", "Type": "wayland", "State": "online", "Seat": "seat0",
+          "TTY": "tty3"},
+    "c8": {"User": 1004, "Name": "dave", "Class": "user", "Type": "wayland", "State": "active"},
+}
+
+# Sessions that are none at a desktop: greetd's greeter, a graphical one
+# here; a login over ssh; and the session of a user who has logged out while
+# some of her processes still run.
+OTHER_SESSIONS = {
+    "2": {"User": 967, "Name": "greeter", "Class": "greeter", "Type": "wayland", "State": "active",
+          "Seat": "seat0", "TTY": "tty1"},
+    "5": {"User": 1002, "Name": "bob", "Class": "user", "Type": "tty", "State": "active", "TTY": "pts/0"},
+    "6": {"User": 1003, "Name": "carol", "Class": "user", "Type": "wayland", "State": "closing"},
+}
+
+# A title and a text as a caller passes them: the text begins with dashes, and
+# notify-send must not take it for an option.
+NOTIFY_TITLE = 'Timeshift: /boot'
+NOTIFY_TEXT = '--help is not an option here: a text that begins with dashes.'
+
+
+def notify_desktop_run(workdir, sessions, args=(NOTIFY_TITLE, NOTIFY_TEXT), failing=(), hanging=()):
+    """Runs notify-desktop with ARGS, where logind holds SESSIONS, and where notify-send fails for the uids in FAILING and hangs for those in HANGING, as a caller running as root might.
+
+    The caller holds a file open as a descriptor beyond stderr, gives
+    notify-desktop a file as stdin and a pipe as stdout, runs it in a
+    directory of its own, and has NOTIFY_CALLER_VARIABLE in its environment.
+
+    Returns the exit status, stdout and stderr; "sent", the calls of
+    notify-send as the stand-in writes them down; "calls", the calls of
+    loginctl, getent and notify-send, with whether each ran under timeout;
+    "timeouts", the calls of timeout, with the duration each was asked for and
+    the time it was asked, in seconds after the start of the run; and "stray",
+    the calls that a stand-in refused. Returns None where it did not end within
+    NOTIFY_DESKTOP_RUN_TIMEOUT seconds.
+    """
+    stubs = tempfile.mkdtemp(dir=workdir)
+    timeout_source = TIMEOUT_STAND_IN.replace("REAL_TIMEOUT", shutil.which("timeout"), 1)
+    timeout_source = timeout_source.replace("SHORT_TIMEOUT", str(NOTIFY_DESKTOP_SHORT_TIMEOUT), 1)
+    for name, source in (("loginctl", LOGINCTL_STAND_IN), ("getent", GETENT_STAND_IN),
+                         ("setpriv", SETPRIV_STAND_IN), ("timeout", timeout_source),
+                         ("notify-send", NOTIFY_SEND_STAND_IN)):
+        write_file(os.path.join(stubs, name), source.replace("PYTHON", sys.executable, 1))
+        os.chmod(os.path.join(stubs, name), 0o755)
+    for tool in ("bash", "env"):
+        os.symlink(shutil.which(tool), os.path.join(stubs, tool))
+    write_file(os.path.join(stubs, "scenario.json"), json.dumps({
+        "sessions": sessions, "users": NOTIFY_USERS,
+        "failing": [str(uid) for uid in failing], "hanging": [str(uid) for uid in hanging],
+    }))
+    with open(os.path.join(stubs, "held-by-the-caller"), "w") as held, \
+            open(os.path.join(stubs, "scenario.json")) as stdin:
+        started = time.monotonic()
+        try:
+            res = subprocess.run([os.path.abspath(repo_path(NOTIFY_DESKTOP)), *args],
+                                 env={"PATH": stubs, NOTIFY_CALLER_VARIABLE: "root"}, cwd=stubs, stdin=stdin,
+                                 pass_fds=(held.fileno(),), capture_output=True, text=True,
+                                 timeout=NOTIFY_DESKTOP_RUN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return None
+    timeouts = [json.loads(line) for line in read_lines(os.path.join(stubs, "timeout.log"))]
+    return {"status": res.returncode, "stdout": res.stdout, "stderr": res.stderr,
+            "sent": [json.loads(line) for line in read_lines(os.path.join(stubs, "notify-send.log"))],
+            "calls": [json.loads(line) for line in read_lines(os.path.join(stubs, "calls.log"))],
+            "timeouts": [{**call, "at": call["at"] - started} for call in timeouts],
+            "stray": [json.loads(line) for line in read_lines(os.path.join(stubs, "stray.log"))]}
+
+
+def expect_notify_desktop_run(label, run, out_errors, status=0):
+    """Whether RUN, a run of notify-desktop that LABEL describes, ended with STATUS, wrote nothing to stdout, wrote to stderr exactly where STATUS is not 0, and called no stand-in in a way it refuses, reporting each of those that it did not."""
+    if run is None:
+        out_errors.append(f"❌ notify-desktop, {label}: did not end within {NOTIFY_DESKTOP_RUN_TIMEOUT} s.")
+        return False
+    faults = []
+    if run["status"] != status:
+        faults.append(f"ended with status {run['status']}, expected {status}")
+    if run["stdout"]:
+        faults.append(f"wrote {run['stdout']!r} to stdout")
+    if status == 0 and run["stderr"]:
+        faults.append(f"wrote {run['stderr']!r} to stderr, although nothing failed")
+    if status != 0 and not run["stderr"]:
+        faults.append("said nothing on stderr about what failed")
+    if run["stray"]:
+        faults.append(f"called {run['stray']!r}, which it is not to call")
+    for fault in faults:
+        out_errors.append(f"❌ notify-desktop, {label}: {fault}.")
+    return not faults
+
+
+def notify_time_faults(run):
+    """What is wrong with the time that RUN gave what it asked: every call of loginctl, getent and notify-send ran under timeout, and timeout ended each NOTIFY_DESKTOP_LIMIT seconds after the start of the run at the latest, give or take NOTIFY_DESKTOP_SLACK."""
+    faults = [f"ran {call['name']} {call['args']!r} without timeout" for call in run["calls"] if not call["bounded"]]
+    for call in run["timeouts"]:
+        if call["at"] + call["duration"] > NOTIFY_DESKTOP_LIMIT + NOTIFY_DESKTOP_SLACK:
+            faults.append(f"gave {call['program']} {call['duration']} s through timeout {call['at']:.1f} s after its "
+                          f"start, which ends after the {NOTIFY_DESKTOP_LIMIT} s it has altogether")
+    return faults
+
+
+def check_notify_desktop_reaches_desktop_users(workdir, out_errors):
+    """Every user logged in at a desktop gets the notification once, as a critical one that does not expire, on the user's own session bus, from notify-send running with the user's uid and groups, and nobody else gets it.
+
+    The hooks that use it run as root, and a session bus serves its own user
+    alone: notify-send has to run as that user and talk to the bus at
+    /run/user/UID/bus. alice's primary group is users, which shows that the
+    group comes from her entry in /etc/passwd. Each user gets one
+    notification, however many desktop sessions the user holds, since they
+    share one bus; a session that is not at a desktop gets none: the greeter,
+    even where it is a graphical one, the service manager of a user, a login
+    over ssh, and a session whose user has logged out. It is critical and
+    asks not to expire, so that it is still on screen when the user looks:
+    COSMIC hides one that does not ask so after a few seconds, critical or
+    not. The title and the text come after --, so that a text beginning with
+    dashes is not taken for an option. Everything that notify-desktop asks
+    runs under timeout.
+    """
+    run = notify_desktop_run(workdir, {**DESKTOP_SESSIONS, **OTHER_SESSIONS})
+    if not expect_notify_desktop_run("users at desktops", run, out_errors):
+        return
+    expected = {uid: {"reuid": uid, "regid": NOTIFY_USERS[uid][1], "init-groups": True}
+                for uid in ("1000", "1001", "1004")}
+    got = {}
+    for call in run["sent"]:
+        uid = (call["identity"] or {}).get("reuid")
+        if uid in got:
+            out_errors.append(f"❌ notify-desktop, users at desktops: notified the uid {uid} more than once.")
+        got[uid] = call
+        if call["identity"] is None or call["identity"] != expected.get(uid):
+            out_errors.append(f"❌ notify-desktop, users at desktops: ran notify-send with the identity "
+                              f"{call['identity']!r}; expected one of {sorted(expected.values(), key=str)!r}.")
+        if uid and call["bus"] != f"unix:path=/run/user/{uid}/bus":
+            out_errors.append(f"❌ notify-desktop, users at desktops: notify-send for the uid {uid} talked to "
+                              f"{call['bus']!r}, not to the session bus of that user.")
+        if call["argv"][-3:] != ["--", NOTIFY_TITLE, NOTIFY_TEXT]:
+            out_errors.append(f"❌ notify-desktop, users at desktops: ran notify-send with {call['argv']!r}; expected "
+                              f"it to end with --, the title and the text.")
+        if "--urgency=critical" not in call["argv"]:
+            out_errors.append(f"❌ notify-desktop, users at desktops: ran notify-send with {call['argv']!r}, which "
+                              f"does not make the notification critical.")
+        if "--expire-time=0" not in call["argv"]:
+            out_errors.append(f"❌ notify-desktop, users at desktops: ran notify-send with {call['argv']!r}, which "
+                              f"does not ask the notification not to expire, so that COSMIC hides it after a few "
+                              f"seconds.")
+    if sorted(got, key=str) != sorted(expected):
+        out_errors.append(f"❌ notify-desktop, users at desktops: notified the uids {sorted(got, key=str)!r}; "
+                          f"expected {sorted(expected)!r}, the users at a desktop.")
+    for fault in notify_time_faults(run):
+        out_errors.append(f"❌ notify-desktop, users at desktops: {fault}.")
+
+
+def check_notify_desktop_escapes_markup(workdir, out_errors):
+    """notify-desktop passes on an &, a < and a > in the text as &amp;, &lt; and &gt;, and the title as it is.
+
+    mako and xfce4-notifyd read the text of a notification as Pango markup,
+    in which & begins an entity and < a tag, so that a text holding either
+    would not show as it stands. cosmic-notifications 1.12 reads the tags
+    but not the entities, although it announces body-markup, and shows
+    &amp; as it is written. The title is plain text to every notification
+    daemon, and mako escapes it itself: escaped, it would show &amp;. From
+    bash 5.2 on, an unquoted & in the replacement of ${TEXT//</&lt;} stands
+    for what the pattern matched, which turns < into <lt;.
+    """
+    title, text = "Timeshift & /boot <1>", "-- a & b <i>c</i> -> d"
+    run = notify_desktop_run(workdir, DESKTOP_SESSIONS, args=(title, text))
+    if not expect_notify_desktop_run("markup", run, out_errors):
+        return
+    expected = ["--", title, "-- a &amp; b &lt;i&gt;c&lt;/i&gt; -&gt; d"]
+    if not run["sent"]:
+        out_errors.append("❌ notify-desktop, markup: notified nobody.")
+    for call in run["sent"]:
+        if call["argv"][-3:] != expected:
+            out_errors.append(f"❌ notify-desktop, markup: ran notify-send with {call['argv'][-3:]!r} at its end; "
+                              f"expected {expected!r}.")
+
+
+def check_notify_desktop_leaves_the_caller_behind(workdir, out_errors):
+    """notify-send gets nothing of its caller but stderr: no other file descriptor, stdin and stdout from /dev/null, / as its working directory, and no variable of the caller's environment.
+
+    The caller runs as root, and notify-send as the user, whose other
+    processes may be allowed to trace it, as with Ditana's option for
+    kernel.yama.ptrace_scope=0, and to use whatever it holds: a file of root's
+    left open, a terminal or a pipe of root's, or a directory that the user
+    could not enter otherwise. stderr stays, for the line saying why a
+    notification failed.
+    """
+    run = notify_desktop_run(workdir, DESKTOP_SESSIONS)
+    if not expect_notify_desktop_run("the caller's things", run, out_errors):
+        return
+    if not run["sent"]:
+        out_errors.append("❌ notify-desktop, the caller's things: notified nobody.")
+    for call in run["sent"]:
+        faults = []
+        if call["fds"] != [0, 1, 2]:
+            faults.append(f"held the file descriptors {call['fds']!r}; expected 0, 1 and 2 alone")
+        for stream in ("stdin", "stdout"):
+            if call[stream] != "/dev/null":
+                faults.append(f"had {call[stream]!r} as {stream}; expected /dev/null")
+        if call["cwd"] != "/":
+            faults.append(f"ran in {call['cwd']!r}; expected /")
+        if NOTIFY_CALLER_VARIABLE in call["environment"]:
+            faults.append(f"got {NOTIFY_CALLER_VARIABLE} from the environment of the caller")
+        for fault in faults:
+            out_errors.append(f"❌ notify-desktop, the caller's things: notify-send {fault}.")
+
+
+def check_notify_desktop_nobody_at_desktop(workdir, out_errors):
+    """Where nobody is logged in at a desktop, notify-desktop runs no notify-send, says nothing and ends with 0, also where logind cannot be reached.
+
+    This is the rescue system of the installation medium, where a restore
+    runs the hooks of the installed system, a server without a desktop, and
+    a Timeshift schedule that fires with nobody logged in. A notification
+    that has nobody to go to is not a failure: it falls away, and the caller
+    goes on as before.
+    """
+    for label, sessions in (("no session at all", {}), ("sessions at no desktop", OTHER_SESSIONS),
+                            ("logind out of reach", None)):
+        run = notify_desktop_run(workdir, sessions)
+        if expect_notify_desktop_run(label, run, out_errors) and run["sent"]:
+            out_errors.append(f"❌ notify-desktop, {label}: ran notify-send {run['sent']!r}; expected it to "
+                              f"notify nobody.")
+
+
+def check_notify_desktop_failures(workdir, out_errors):
+    """Where the notification does not reach a user, notify-desktop still notifies the others, names each user it did not reach on stderr, and ends with 1; where a session bus does not answer, the others get what is left of NOTIFY_DESKTOP_LIMIT seconds altogether.
+
+    notify-send fails where no notification daemon answers, and a user may
+    have no entry in /etc/passwd by the time it runs. Where the session bus
+    of a user does not answer, timeout ends notify-send once the time is up,
+    here after NOTIFY_DESKTOP_SHORT_TIMEOUT seconds: a Timeshift hook that
+    shows a notification would otherwise wait as long as the bus does, and
+    Timeshift with it. The limit holds for the whole run, not for each user:
+    two buses that do not answer, alice's and carol's, would hold up the
+    caller twice as long otherwise, and whichever comes first, a call follows
+    it that has to make do with what is left.
+    """
+    sessions = dict(DESKTOP_SESSIONS)
+    sessions["9"] = {"User": 1005, "Name": "erin", "Class": "user", "Type": "wayland", "State": "active"}
+    sessions["10"] = {"User": 1003, "Name": "carol", "Class": "user", "Type": "wayland", "State": "active"}
+    run = notify_desktop_run(workdir, sessions, failing=(1000,), hanging=(1001, 1003))
+    if not expect_notify_desktop_run("users it does not reach", run, out_errors, status=1):
+        return
+    reached = [call for call in run["sent"] if (call["identity"] or {}).get("reuid") == "1004"]
+    if len(reached) != 1:
+        out_errors.append(f"❌ notify-desktop, users it does not reach: notified dave {len(reached)} times, the "
+                          f"one user whose bus answers; expected once.")
+    for name in ("operator", "alice", "carol", "the user with the uid 1005"):
+        if name not in run["stderr"]:
+            out_errors.append(f"❌ notify-desktop, users it does not reach: did not name {name} on stderr; it wrote "
+                              f"{run['stderr']!r}.")
+    for fault in notify_time_faults(run):
+        out_errors.append(f"❌ notify-desktop, users it does not reach: {fault}.")
+
+
+def check_notify_desktop_usage(workdir, out_errors):
+    """Called with anything but a title and a text, notify-desktop asks nobody, shows nothing, and ends with 2 and its usage on stderr."""
+    for args in ((), (NOTIFY_TITLE,), (NOTIFY_TITLE, NOTIFY_TEXT, "a third")):
+        run = notify_desktop_run(workdir, DESKTOP_SESSIONS, args=args)
+        label = f"{len(args)} arguments"
+        if expect_notify_desktop_run(label, run, out_errors, status=2) and (run["sent"]
+                                                                            or "usage:" not in run["stderr"]):
+            out_errors.append(f"❌ notify-desktop, {label}: ran notify-send {run['sent']!r} and wrote "
+                              f"{run['stderr']!r}; expected its usage and nothing else.")
+
+
+def check_notify_desktop(out_errors):
+    with tempfile.TemporaryDirectory() as workdir:
+        check_notify_desktop_reaches_desktop_users(workdir, out_errors)
+        check_notify_desktop_escapes_markup(workdir, out_errors)
+        check_notify_desktop_leaves_the_caller_behind(workdir, out_errors)
+        check_notify_desktop_nobody_at_desktop(workdir, out_errors)
+        check_notify_desktop_failures(workdir, out_errors)
+        check_notify_desktop_usage(workdir, out_errors)
+
+
+print("🔍 Checking notify-desktop, which shows a notification to the users logged in at a desktop...")
+notify_errors = []
+check_notify_desktop(notify_errors)
+for line in notify_errors:
+    print(line)
+if notify_errors:
+    errors = True
+
+# ---------------------------------------------------------------------------
 # The Timeshift hooks that copy /boot into every btrfs snapshot and write it
 # back when the snapshot is restored.
 #
@@ -8305,14 +8822,42 @@ if zpool_errors:
 # DITANA_ROOT names, with /boot and the EFI system partition below it at
 # /boot/efi, and the top level of its btrfs file system as Timeshift mounts it
 # below /run/timeshift, with the snapshots in timeshift-btrfs/snapshots. PATH
-# holds stand-ins for btrfs, mountpoint and rsync, the programs of
-# BOOT_HOOK_TOOLS, and nothing else, so that no check can reach the /boot of
-# the machine that runs them. The stand-in for rsync runs the real one.
+# holds stand-ins for btrfs, mountpoint, rsync and systemd-cat, the programs
+# of BOOT_HOOK_TOOLS, and nothing else, so that no check can reach the /boot or
+# the journal of the machine that runs them. The stand-in for rsync runs the
+# real one. In place of notify-desktop the root holds a stand-in that writes
+# down what it is asked to show, so that no check reaches a desktop either.
 # ---------------------------------------------------------------------------
 
 TIMESHIFT_BOOT_SETTING = 'configure-automatic-snapshots-btrfs-boot'
 TIMESHIFT_BACKUP_HOOK = '/etc/timeshift/backup-hooks.d/ditana-boot'
 TIMESHIFT_RESTORE_HOOK = '/etc/timeshift/restore-hooks.d/ditana-boot'
+
+# The title of the notifications of the hooks, the identifier of their lines
+# in the journal, and the command that shows those lines, to which a
+# notification points for the whole line.
+BOOT_HOOK_TITLE = 'Timeshift: /boot'
+BOOT_HOOK_IDENTIFIER = 'ditana-boot'
+BOOT_HOOK_JOURNAL = f'journalctl -t {BOOT_HOOK_IDENTIFIER}'
+
+# What the notifications of the hooks begin with, what to do: after a snapshot
+# that holds no copy of /boot, after a restore whose copy into "Before
+# restoring ..." failed, and after a restore that may leave a system that does
+# not start.
+BOOT_ACTION_SNAPSHOT = 'Make room on the disk and take a new snapshot'
+BOOT_ACTION_RESTORE_AGAIN = 'Make room on the disk and redo the restore before restarting'
+BOOT_ACTION_RESCUE = 'If the system does not start, use the Ditana rescue system'
+
+# How much of a notification mako, the notification daemon of niri and Wayfire,
+# shows by default: a box of 300 by 100 pixels, of which a padding of 5 and a
+# border of 2 leave 286 by 86 for the title in bold on the first line and the
+# text below it, in 10-point monospace, which the setting
+# monospace-font-family makes JetBrainsMono Nerd Font Mono. Its characters are
+# 8 pixels wide and its lines 18 pixels high: 35 characters to a line, and four
+# lines, after which mako cuts the rest off with an ellipsis. DejaVu Sans Mono,
+# whose lines are 17 pixels high, would leave room for a fifth.
+MAKO_COLUMNS = 35
+MAKO_LINES = 4
 
 # The directories whose executables Timeshift runs through run-parts, after
 # each snapshot and after each restore.
@@ -8460,6 +9005,43 @@ if fails_into and (destination == fails_into or destination.startswith(fails_int
 sys.exit(status)
 '''
 
+# The stand-in for systemd-cat: «systemd-cat -t IDENTIFIER -p PRIORITY» writes
+# the identifier, the priority and each line it reads to STUB_BOOT_JOURNAL, as
+# one JSON array per line. Where the scenario has no journal, as the rescue
+# system of the installation medium has none, it fails as systemd-cat does
+# there, saying so on stderr. It refuses any other call with status 2 and logs
+# it.
+SYSTEMD_CAT_STAND_IN = r'''#!PYTHON -IS
+import json, os, sys
+
+args = sys.argv[1:]
+if len(args) != 4 or args[0] != "-t" or args[2] != "-p":
+    with open(os.environ["STUB_BOOT_STRAY"], "a") as f:
+        f.write(json.dumps(["systemd-cat"] + args) + "\n")
+    print(f"stand-in systemd-cat: unexpected arguments {args}", file=sys.stderr)
+    sys.exit(2)
+with open(os.environ["STUB_BOOT_SCENARIO"]) as f:
+    if not json.load(f)["journal"]:
+        print("Failed to create stream fd: No such file or directory", file=sys.stderr)
+        sys.exit(1)
+with open(os.environ["STUB_BOOT_JOURNAL"], "a") as f:
+    for line in sys.stdin.read().splitlines():
+        f.write(json.dumps([args[1], args[3], line]) + "\n")
+'''
+
+# The stand-in for /usr/lib/ditana/notify-desktop, below the root of the
+# system: it writes its arguments to STUB_BOOT_NOTIFICATIONS, as one JSON array
+# per call, and ends with 1, without a word, as where the notification did
+# not reach anyone. Every check of a hook that shows a notification thereby
+# shows as well that the status of the hook does not depend on it.
+NOTIFY_DESKTOP_BOOT_STAND_IN = r'''#!PYTHON -IS
+import json, os, sys
+
+with open(os.environ["STUB_BOOT_NOTIFICATIONS"], "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+sys.exit(1)
+'''
+
 
 def put_tree(path, files):
     """Writes FILES, a map of paths relative to PATH to their content, below PATH."""
@@ -8473,10 +9055,11 @@ def boot_system(workdir):
     Returns its paths: "base", the directory; "root", its root, which holds
     /boot as BOOT_AT_SNAPSHOT has it, with the symlink vmlinuz to
     vmlinuz-linux-lts and the empty lost+found of ext4 with the mode 0700, the
-    EFI system partition at /boot/efi as EFI_AT_SNAPSHOT has it, and the
-    backup hook of the repository at its place in /etc, which the restore
-    hook runs; "boot", its /boot; "top", the top level of its btrfs file
-    system; and "snapshots", where Timeshift keeps the snapshots there.
+    EFI system partition at /boot/efi as EFI_AT_SNAPSHOT has it, the backup
+    hook of the repository at its place in /etc, which the restore hook runs,
+    and the stand-in for notify-desktop at its place in /usr/lib/ditana;
+    "boot", its /boot; "top", the top level of its btrfs file system; and
+    "snapshots", where Timeshift keeps the snapshots there.
     """
     base = tempfile.mkdtemp(dir=workdir)
     system = {"base": base, "root": os.path.join(base, "root"), "top": os.path.join(base, "top")}
@@ -8490,6 +9073,9 @@ def boot_system(workdir):
     hook = os.path.join(system["root"], TIMESHIFT_BACKUP_HOOK.lstrip("/"))
     os.makedirs(os.path.dirname(hook))
     os.symlink(os.path.abspath(repo_path(TIMESHIFT_BACKUP_HOOK)), hook)
+    notify = os.path.join(system["root"], NOTIFY_DESKTOP.lstrip("/"))
+    write_file(notify, NOTIFY_DESKTOP_BOOT_STAND_IN.replace("PYTHON", sys.executable, 1))
+    os.chmod(notify, 0o755)
     os.makedirs(system["snapshots"])
     return system
 
@@ -8515,7 +9101,8 @@ def tree_difference(got, expected):
     return sorted(path for path in set(got) | set(expected) if got.get(path) != expected.get(path))
 
 
-def boot_hook_run(hook, system, snapshot, subvolumes, mounts=("boot", "boot/efi"), fails_into=None):
+def boot_hook_run(hook, system, snapshot, subvolumes, mounts=("boot", "boot/efi"), fails_into=None,
+                  has_journal=True):
     """Runs HOOK, TIMESHIFT_BACKUP_HOOK or TIMESHIFT_RESTORE_HOOK of the repository, for SYSTEM from boot_system(), as Timeshift runs it through run-parts.
 
     TS_SNAPSHOT_PATH is SNAPSHOT, and stays unset where SNAPSHOT is None, as
@@ -8524,27 +9111,35 @@ def boot_hook_run(hook, system, snapshot, subvolumes, mounts=("boot", "boot/efi"
     there, as the stand-in for btrfs reports them, and MOUNTS names the paths
     below the root that the stand-in for mountpoint reports as mount points.
     Where FAILS_INTO is set, rsync fails after doing its work wherever its
-    destination lies below FAILS_INTO.
+    destination lies below FAILS_INTO. Where HAS_JOURNAL is not set, there is
+    no journal, and systemd-cat fails as it does in the rescue system of the
+    installation medium.
 
-    Returns the exit status, stdout, stderr and the calls that a stand-in
-    refused, or None where the hook did not end within BOOT_HOOK_TIMEOUT
-    seconds. A hook that cannot be started, as one that is not executable,
-    ends with 126, as in a shell, and says why on stderr.
+    Returns the exit status, stdout, stderr, the calls that a stand-in
+    refused, "notifications", the arguments of each call of notify-desktop,
+    and "journal", the identifier, the priority and the text of each line
+    written to the journal; or None where the hook did not end within
+    BOOT_HOOK_TIMEOUT seconds. A hook that cannot be started, as one that is
+    not executable, ends with 126, as in a shell, and says why on stderr.
     """
     base = system["base"]
     bin_dir = os.path.join(base, "bin")
     if not os.path.isdir(bin_dir):
         os.mkdir(bin_dir)
         for name, source in (("btrfs", BTRFS_STAND_IN), ("mountpoint", MOUNTPOINT_STAND_IN),
-                             ("rsync", RSYNC_STAND_IN.replace("REAL_RSYNC", shutil.which("rsync"), 1))):
+                             ("rsync", RSYNC_STAND_IN.replace("REAL_RSYNC", shutil.which("rsync"), 1)),
+                             ("systemd-cat", SYSTEMD_CAT_STAND_IN)):
             write_file(os.path.join(bin_dir, name), source.replace("PYTHON", sys.executable, 1))
             os.chmod(os.path.join(bin_dir, name), 0o755)
         for tool in BOOT_HOOK_TOOLS:
             os.symlink(shutil.which(tool), os.path.join(bin_dir, tool))
     scenario = os.path.join(base, "scenario.json")
     stray = os.path.join(base, "stray.log")
-    if os.path.exists(stray):
-        os.remove(stray)
+    journal = os.path.join(base, "journal.log")
+    notifications = os.path.join(base, "notifications.log")
+    for log in (stray, journal, notifications):
+        if os.path.exists(log):
+            os.remove(log)
 
     def shown(path):
         return os.path.relpath(path, system["top"]) if path.startswith(system["top"] + "/") else "@"
@@ -8554,9 +9149,10 @@ def boot_hook_run(hook, system, snapshot, subvolumes, mounts=("boot", "boot/efi"
                        for path, (uuid, parent) in subvolumes.items()},
         "mounts": [os.path.realpath(os.path.join(system["root"], mount)) for mount in mounts],
         "fails_into": os.path.realpath(fails_into) if fails_into else None,
+        "journal": has_journal,
     }))
     env = {"PATH": bin_dir, "DITANA_ROOT": system["root"], "STUB_BOOT_SCENARIO": scenario,
-           "STUB_BOOT_STRAY": stray}
+           "STUB_BOOT_STRAY": stray, "STUB_BOOT_JOURNAL": journal, "STUB_BOOT_NOTIFICATIONS": notifications}
     if snapshot is not None:
         env["TS_SNAPSHOT_PATH"] = snapshot
     try:
@@ -8565,13 +9161,77 @@ def boot_hook_run(hook, system, snapshot, subvolumes, mounts=("boot", "boot/efi"
     except subprocess.TimeoutExpired:
         return None
     except OSError as e:
-        return {"status": 126, "stdout": "", "stderr": f"cannot start {hook}: {e}", "stray": []}
+        return {"status": 126, "stdout": "", "stderr": f"cannot start {hook}: {e}", "stray": [],
+                "notifications": [], "journal": []}
     return {"status": res.returncode, "stdout": res.stdout, "stderr": res.stderr,
-            "stray": [json.loads(line) for line in read_lines(stray)]}
+            "stray": [json.loads(line) for line in read_lines(stray)],
+            "notifications": [json.loads(line) for line in read_lines(notifications)],
+            "journal": [json.loads(line) for line in read_lines(journal)]}
 
 
-def expect_boot_run(label, run, out_errors, status=0):
-    """Whether RUN, a run of a hook that LABEL describes, ended with STATUS, called no stand-in in a way it refuses, wrote nothing to stderr where STATUS is 0 and something where it is not, reporting each of those that it did not."""
+def mako_lines(title, text):
+    """The lines of a notification with TITLE and TEXT as mako shows them by default, or more of them: a line breaks at a blank, unless what follows the blank begins with / or with a mark that Pango keeps on the line before, by rule LB13 of UAX #14, and within a word only where the word is longer than a line.
+
+    Pango breaks a line at those blanks, and also after / and after a hyphen
+    within a word, so that it never needs more lines than this: a text that
+    fits here fits in mako. A line break in TEXT begins a line of its own.
+    """
+    lines = []
+    for paragraph in (title, *text.split("\n")):
+        glued = re.sub(r" (?=[/)\]}!,.:;?])", "\u00a0", paragraph)
+        wrapped = textwrap.wrap(glued, width=MAKO_COLUMNS, break_on_hyphens=False) or [""]
+        lines += [line.replace("\u00a0", " ") for line in wrapped]
+    return lines
+
+
+def boot_alert_faults(run, alert, action, has_journal=True):
+    """What is wrong with what RUN, a run of a hook, showed on the desktops and wrote to the journal, where it is to tell the user at the desktop of a line of the priority ALERT, err or warning, beginning with what to do, ACTION, or nothing where ALERT is None.
+
+    The line is the last one the hook said, on stderr for err and on stdout
+    for warning, without the name of the hook in front of it. Where the run
+    HAS_JOURNAL, it is to be the last line in the journal, written with that
+    priority as ditana-boot; every line in the journal is to be written as
+    ditana-boot. The one notification of the run begins with ACTION and
+    points to BOOT_HOOK_JOURNAL for the line, all of it within what mako
+    shows: the line itself would not fit there.
+    """
+    if alert is None:
+        faults = []
+        if run["notifications"]:
+            faults.append(f"showed the notifications {run['notifications']!r}, although it had nothing to tell")
+        if run["journal"]:
+            faults.append(f"wrote {run['journal']!r} to the journal, although it had nothing to tell")
+        return faults
+    said = (run["stderr"] if alert == "err" else run["stdout"]).splitlines()
+    line = said[-1].removeprefix(f"{BOOT_HOOK_IDENTIFIER}: ") if said else ""
+    faults = []
+    if len(run["notifications"]) != 1 or run["notifications"][0][:1] != [BOOT_HOOK_TITLE]:
+        faults.append(f"showed the notifications {run['notifications']!r}; expected one, titled {BOOT_HOOK_TITLE!r}")
+    else:
+        text = run["notifications"][0][-1]
+        if not text.startswith(action):
+            faults.append(f"showed the notification {text!r}, which does not begin with what to do, {action!r}")
+        if BOOT_HOOK_JOURNAL not in text:
+            faults.append(f"showed the notification {text!r}, which does not point to {BOOT_HOOK_JOURNAL} for the "
+                          f"whole line")
+        shown = mako_lines(BOOT_HOOK_TITLE, text)
+        if len(shown) > MAKO_LINES:
+            faults.append(f"showed the notification {text!r}, which takes the lines {shown!r} in mako, more than the "
+                          f"{MAKO_LINES} it shows")
+    if has_journal and run["journal"][-1:] != [[BOOT_HOOK_IDENTIFIER, alert, line]]:
+        faults.append(f"wrote {run['journal']!r} to the journal; expected {line!r} last, as {BOOT_HOOK_IDENTIFIER} "
+                      f"with the priority {alert}")
+    if any(entry[0] != BOOT_HOOK_IDENTIFIER for entry in run["journal"]):
+        faults.append(f"wrote {run['journal']!r} to the journal, not all of it as {BOOT_HOOK_IDENTIFIER}")
+    return faults
+
+
+def expect_boot_run(label, run, out_errors, status=0, alert=None, action=None, has_journal=True):
+    """Whether RUN, a run of a hook that LABEL describes, ended with STATUS, called no stand-in in a way it refuses, wrote nothing to stderr where STATUS is 0 and something where it is not, and told the user at the desktop of its last line, with the priority ALERT, beginning with ACTION, as boot_alert_faults() has it, or nothing at all where ALERT is None, reporting each of those that it did not.
+
+    A run that goes as it should has nothing to tell the user, and shows no
+    notification.
+    """
     if run is None:
         out_errors.append(f"❌ {label}: did not end within {BOOT_HOOK_TIMEOUT} s.")
         return False
@@ -8584,6 +9244,7 @@ def expect_boot_run(label, run, out_errors, status=0):
         faults.append("said nothing on stderr about what failed")
     if run["stray"]:
         faults.append(f"called {run['stray']!r}, which no hook is to call")
+    faults += boot_alert_faults(run, alert, action, has_journal)
     for fault in faults:
         out_errors.append(f"❌ {label}: {fault}; it printed {run['stdout']!r}.")
     return not faults
@@ -8634,20 +9295,31 @@ def boot_restore_system(workdir, out_errors, with_copy=True):
 
 
 def check_timeshift_boot_setting(all_settings, out_errors):
-    """configure-automatic-snapshots-btrfs-boot ships both hooks, by default exactly where Timeshift runs in btrfs mode: with configure-automatic-snapshots and btrfs-filesystem.
+    """configure-automatic-snapshots-btrfs-boot ships both hooks and every program under /usr/lib/ditana/ that they name, notify-desktop among them, by default exactly where Timeshift runs in btrfs mode: with configure-automatic-snapshots and btrfs-filesystem.
 
     In btrfs mode Timeshift snapshots the subvolume @ alone, and /boot is a
     partition of its own, so that a restore across a kernel update leaves a
     kernel that finds no modules unless the hooks copy /boot. On ext4 and
     xfs Timeshift runs in rsync mode and copies /boot along with the rest,
-    and ZFS takes snapshots of its own instead of Timeshift.
+    and ZFS takes snapshots of its own instead of Timeshift. Without
+    notify-desktop a hook would say "No such file or directory" in a
+    terminal that nobody sees, and nobody at the desktop would learn that a
+    restore may have left a system that does not start.
     """
     setting = next((s for s in all_settings if s.get('name') == TIMESHIFT_BOOT_SETTING), None)
     if setting is None:
         out_errors.append(f"❌ No setting is named {TIMESHIFT_BOOT_SETTING}, which ships the Timeshift hooks that copy "
                           f"/boot into each btrfs snapshot and write it back at its restore.")
         return
-    missing = [hook for hook in (TIMESHIFT_BACKUP_HOOK, TIMESHIFT_RESTORE_HOOK) if hook not in setting.get('files', [])]
+    hooks = (TIMESHIFT_BACKUP_HOOK, TIMESHIFT_RESTORE_HOOK)
+    named = set()
+    for hook in hooks:
+        with open(repo_path(hook)) as f:
+            # The hooks call the programs as "$root/usr/lib/ditana/...", and their
+            # comments name them at the end of a sentence as well: a name ends
+            # before a dot.
+            named |= set(re.findall(r"/usr/lib/ditana/[\w.+-]*[\w+-]", f.read()))
+    missing = [path for path in (*hooks, *sorted(named | {NOTIFY_DESKTOP})) if path not in setting.get('files', [])]
     if missing:
         out_errors.append(f"❌ Setting '{TIMESHIFT_BOOT_SETTING}' does not ship {', '.join(missing)}.")
     default = setting.get('default-value')
@@ -8692,7 +9364,8 @@ def check_boot_copy(workdir, out_errors):
     copy lacks would be missing from /boot after a restore. The EFI system
     partition stays out: it may hold the bootloaders of other systems, and a
     kernel update leaves it alone. Nothing else stays in the snapshot, the
-    copy under the name it is written to first least of all.
+    copy under the name it is written to first least of all. With nothing to
+    tell, the hook shows no notification and writes nothing to the journal.
     """
     system = boot_system(workdir)
     snapshot = snapshot_dir(system, RESTORED_SNAPSHOT)
@@ -8738,16 +9411,22 @@ def check_boot_copy_boot_in_root(workdir, out_errors):
 
 
 def check_boot_copy_cut_short(workdir, out_errors):
-    """A copy that rsync cannot complete, as when the disk fills up halfway, leaves no copy in the snapshot under either name, and the backup hook ends with 1 and a line on stderr.
+    """A copy that rsync cannot complete, as when the disk fills up halfway, leaves no copy in the snapshot under either name, and the backup hook ends with 1 and a line on stderr, which it writes to the journal as well, with a notification that says to make room on the disk and take a new snapshot.
 
     A partial copy taken for a whole one would have the restore write back a
     /boot that lacks a kernel or an initramfs; where the copy is missing,
-    the restore leaves /boot as it is.
+    the restore leaves /boot as it is. Timeshift shows the line on stderr in
+    a terminal at most and writes it to no log, so that whoever took the
+    snapshot from Timeshift's window, or on a schedule, would otherwise learn
+    of it only once restoring the snapshot has left a system that does not
+    start. The notification has to say what to do: Timeshift reports right
+    after it that the snapshot is saved.
     """
     system = boot_system(workdir)
     snapshot = snapshot_dir(system, RESTORED_SNAPSHOT)
     run = boot_hook_run(TIMESHIFT_BACKUP_HOOK, system, snapshot, {}, fails_into=snapshot)
-    if expect_boot_run("backup hook, rsync failing", run, out_errors, status=1) and os.listdir(snapshot) != ["@"]:
+    if expect_boot_run("backup hook, rsync failing", run, out_errors, status=1, alert="err",
+                       action=BOOT_ACTION_SNAPSHOT) and os.listdir(snapshot) != ["@"]:
         out_errors.append(f"❌ backup hook, rsync failing: left {sorted(os.listdir(snapshot))!r} in the snapshot; "
                           f"expected @ alone.")
 
@@ -8762,7 +9441,8 @@ def check_boot_restore(workdir, out_errors):
     systems. Timeshift runs no backup hooks for "Before restoring ...", so
     the restore hook copies the /boot it overwrites there, as the backup
     hook does, and undoing the restore brings back the kernel whose modules
-    are in that snapshot.
+    are in that snapshot. A restore that goes as it should shows no
+    notification and writes nothing to the journal.
     """
     made = boot_restore_system(workdir, out_errors)
     if made is None:
@@ -8790,14 +9470,17 @@ def check_boot_restore(workdir, out_errors):
 
 
 def check_boot_restore_without_copy(workdir, out_errors):
-    """A snapshot without a copy of /boot, as one taken before the hooks were installed, leaves /boot as it is, with 0 and a line saying so, and "Before restoring ..." gets its copy all the same.
+    """A snapshot without a copy of /boot, as one taken before the hooks were installed, leaves /boot as it is, with 0 and a line saying so, which the hook writes to the journal as a warning, with a notification that says to use the rescue system should the system not start; "Before restoring ..." gets its copy all the same.
 
     What /boot held then is lost. Where the restored system finds no modules
     for the kernel in /boot, the rescue system of the installation medium
     repairs it from Ditana 0.9.5 on, while an older medium offers a restore
-    and a shell there. "Before restoring ..." holds the system whose kernel
-    is in /boot now, and its copy brings that kernel back when it is restored
-    in turn, whatever /boot holds by then.
+    and a shell there. Whoever restored from Timeshift's window would see
+    nothing of the line, which Timeshift shows in a terminal at most, and
+    would find out after the reboot, in emergency mode. "Before restoring
+    ..." holds the system whose kernel is in /boot now, and its copy brings
+    that kernel back when it is restored in turn, whatever /boot holds by
+    then.
     """
     made = boot_restore_system(workdir, out_errors, with_copy=False)
     if made is None:
@@ -8805,7 +9488,8 @@ def check_boot_restore_without_copy(workdir, out_errors):
     system, restored, before, subvolumes = made
     current = tree_state(system["boot"])
     run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes)
-    if not expect_boot_run("restore hook, snapshot without a copy", run, out_errors):
+    if not expect_boot_run("restore hook, snapshot without a copy", run, out_errors, alert="warning",
+                           action=BOOT_ACTION_RESCUE):
         return
     if tree_state(system["boot"]) != current:
         out_errors.append(f"❌ restore hook, snapshot without a copy: changed /boot in "
@@ -8878,13 +9562,15 @@ def check_boot_restore_undone(workdir, out_errors):
 
 
 def check_boot_restore_other_system(workdir, out_errors):
-    """Where no snapshot holds the subvolume mounted at /, the restore hook leaves /boot and the snapshots as they are, with 0 and a line saying so.
+    """Where no snapshot holds the subvolume mounted at /, the restore hook leaves /boot and the snapshots as they are, with 0 and a line saying so, and shows no notification.
 
     Timeshift restores the snapshots of another system as well, as one on
     another disk, and runs the restore hooks of the system that runs it,
     whose /boot does not belong to the system restored: Timeshift moves the
     @ of that other system into "Before restoring ...". The same holds where
-    / is on no btrfs at all.
+    / is on no btrfs at all. The system that runs, which this /boot belongs
+    to, was not restored, so the next reboot starts it as before, and there
+    is nothing to warn of.
     """
     for label in ("another system", "/ on no btrfs"):
         made = boot_restore_system(workdir, out_errors)
@@ -8930,12 +9616,14 @@ def check_boot_restore_rsync_mode(workdir, out_errors):
 
 
 def check_boot_restore_failed_subvolume(workdir, out_errors):
-    """Where the @ that starts next is no snapshot of the restored one, the restore hook leaves /boot as it is and ends with 1 and a line on stderr; "Before restoring ..." gets its copy all the same.
+    """Where the @ that starts next is no snapshot of the restored one, the restore hook leaves /boot as it is and ends with 1 and a line on stderr, and shows no notification; "Before restoring ..." gets its copy all the same.
 
     Timeshift goes on to its restore hooks also where it failed to put a
     snapshot of the restored @ in place, as when it could not delete the @
     of an earlier restore before the next reboot. /boot then belongs to the
-    @ that starts next, or to none.
+    @ that starts next, or to none. Timeshift did not restore the system,
+    and the notifications of the hook are for a /boot that it leaves as it
+    is where Timeshift did.
     """
     for label, next_subvolume in (("no @ at the top level", None),
                                   ("@ a snapshot of another one", (NEXT_UUID, OLDER_UUID))):
@@ -8960,11 +9648,16 @@ def check_boot_restore_failed_subvolume(workdir, out_errors):
 
 
 def check_boot_restore_copy_fails(workdir, out_errors):
-    """Where the copy into "Before restoring ..." fails, as on a full disk, the restore hook leaves /boot as it is and no copy there under either name, and ends with 1 and a line on stderr that names the snapshot to restore once more.
+    """Where the copy into "Before restoring ..." fails, as on a full disk, the restore hook leaves /boot as it is and no copy there under either name, and ends with 1 and a line on stderr that names the snapshot to restore once more, with the one notification of the restore, which says to make room on the disk and redo the restore before restarting.
 
     With /boot written back all the same, nothing would hold the /boot that
     belongs to "Before restoring ..." any more, and undoing the restore
-    would leave its system with a kernel that finds no modules.
+    would leave its system with a kernel that finds no modules. The restored
+    system may have no modules for the kernel in /boot either, and whoever
+    restored from Timeshift's window has to learn of it before the reboot.
+    The backup hook, which fails to make the copy, writes its own line to
+    the journal but shows no notification: a restore shows one, and it is
+    the one that says what to do.
     """
     made = boot_restore_system(workdir, out_errors)
     if made is None:
@@ -8972,7 +9665,8 @@ def check_boot_restore_copy_fails(workdir, out_errors):
     system, restored, before, subvolumes = made
     current = tree_state(system["boot"])
     run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes, fails_into=before)
-    if not expect_boot_run("restore hook, copy into \"Before restoring ...\" failing", run, out_errors, status=1):
+    if not expect_boot_run("restore hook, copy into \"Before restoring ...\" failing", run, out_errors, status=1,
+                           alert="err", action=BOOT_ACTION_RESTORE_AGAIN):
         return
     if os.listdir(before) != ["@"]:
         out_errors.append(f"❌ restore hook, copy into \"Before restoring ...\" failing: left "
@@ -9002,7 +9696,8 @@ def check_boot_restore_again_after_failed_copy(workdir, out_errors):
     system, restored, before, subvolumes = made
     own_boot = boot_tree(system["boot"])
     run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes, fails_into=before)
-    if not expect_boot_run("restore hook, copy failing before the second restore", run, out_errors, status=1):
+    if not expect_boot_run("restore hook, copy failing before the second restore", run, out_errors, status=1,
+                           alert="err", action=BOOT_ACTION_RESTORE_AGAIN):
         return
     run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes)
     if not expect_boot_run("restore hook, second restore after a failed copy", run, out_errors):
@@ -9018,10 +9713,15 @@ def check_boot_restore_again_after_failed_copy(workdir, out_errors):
 
 
 def check_boot_restore_undone_after_failed_copy(workdir, out_errors):
-    """Undoing a restore whose copy into "Before restoring ..." failed, instead of restoring the snapshot again, leaves /boot as it is, with 0 and a line saying so, also while the disk is still full.
+    """Undoing a restore whose copy into "Before restoring ..." failed, instead of restoring the snapshot again, leaves /boot as it is, with 0, a line saying that /boot still belongs to that snapshot, and no notification, also while the disk is still full.
 
-    /boot still belongs to the system in "Before restoring ...", so that
-    there is nothing to write back, and nothing to copy that could fail.
+    The failed copy kept the first restore from writing /boot back, so that
+    /boot still belongs to the system in "Before restoring ...": there is
+    nothing to write back, nothing to copy that could fail, and nothing to
+    warn of, as the next boot starts that system as it ran before. The
+    warning for a snapshot without a copy, which "Before restoring ..." is
+    then, would send whoever undid the restore to the rescue system for
+    nothing.
     """
     made = boot_restore_system(workdir, out_errors)
     if made is None:
@@ -9029,7 +9729,8 @@ def check_boot_restore_undone_after_failed_copy(workdir, out_errors):
     system, restored, before, subvolumes = made
     current = tree_state(system["boot"])
     run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes, fails_into=before)
-    if not expect_boot_run("restore hook, copy failing before the restore is undone", run, out_errors, status=1):
+    if not expect_boot_run("restore hook, copy failing before the restore is undone", run, out_errors, status=1,
+                           alert="err", action=BOOT_ACTION_RESTORE_AGAIN):
         return
     subvolumes[os.path.join(system["top"], "@")] = (NEXT_UUID, SYSTEM_UUID)
     run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, before, subvolumes, fails_into=before)
@@ -9039,19 +9740,60 @@ def check_boot_restore_undone_after_failed_copy(workdir, out_errors):
         out_errors.append(f"❌ restore hook, restore undone after a failed copy: changed /boot in "
                           f"{tree_difference(tree_state(system['boot']), current)!r}; expected it to leave /boot as "
                           f"it is.")
-    if not run["stdout"].strip():
+    said = run["stdout"].strip()
+    if not said:
         out_errors.append("❌ restore hook, restore undone after a failed copy: said nothing about leaving /boot as "
                           "it is.")
+    elif BEFORE_RESTORING not in said or "rescue" in said:
+        out_errors.append(f"❌ restore hook, restore undone after a failed copy: said {said!r}; expected a line that "
+                          f"names {BEFORE_RESTORING}, which /boot still belongs to, and does not send to the rescue "
+                          f"system.")
 
 
 def check_boot_restore_write_fails(workdir, out_errors):
-    """Where /boot cannot be written back, the restore hook ends with 1 and a line on stderr."""
+    """Where /boot cannot be written back, the restore hook ends with 1 and a line on stderr, which it writes to the journal as well, with a notification that says to use the rescue system should the system not start.
+
+    /boot may hold parts of the kernel of the restored snapshot and parts of
+    the one of the system that runs then, and the restored system may not
+    start: whoever restored from Timeshift's window, who sees nothing of the
+    line otherwise, has to learn of it before the reboot.
+    """
     made = boot_restore_system(workdir, out_errors)
     if made is None:
         return
     system, restored, before, subvolumes = made
     run = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes, fails_into=system["boot"])
-    expect_boot_run("restore hook, rsync failing on /boot", run, out_errors, status=1)
+    expect_boot_run("restore hook, rsync failing on /boot", run, out_errors, status=1, alert="err",
+                    action=BOOT_ACTION_RESCUE)
+
+
+def check_boot_hooks_without_journal(workdir, out_errors):
+    """Where there is no journal, as in the rescue system of the installation medium, a hook that cannot copy /boot or write it back says its line in the terminal alone, with nothing of systemd-cat, and ends with the same status.
+
+    In the rescue system, which runs «timeshift --restore» inside the
+    installed system, systemd-cat finds no journal, and says so after each
+    line on stderr, which ends up in the terminal below the line of the hook.
+    The stand-in for rsync fails without a word, so that every line in the
+    terminal is to be one of the hook's own.
+    """
+    system = boot_system(workdir)
+    snapshot = snapshot_dir(system, RESTORED_SNAPSHOT)
+    backup = boot_hook_run(TIMESHIFT_BACKUP_HOOK, system, snapshot, {}, fails_into=snapshot, has_journal=False)
+    made = boot_restore_system(workdir, out_errors)
+    if made is None:
+        return
+    system, restored, before, subvolumes = made
+    restore = boot_hook_run(TIMESHIFT_RESTORE_HOOK, system, restored, subvolumes, fails_into=before,
+                            has_journal=False)
+    for label, run, action in (("backup hook, rsync failing without a journal", backup, BOOT_ACTION_SNAPSHOT),
+                               ("restore hook, copy into \"Before restoring ...\" failing without a journal", restore,
+                                BOOT_ACTION_RESTORE_AGAIN)):
+        if not expect_boot_run(label, run, out_errors, status=1, alert="err", action=action, has_journal=False):
+            continue
+        foreign = [line for line in (run["stdout"] + run["stderr"]).splitlines()
+                   if not line.startswith(f"{BOOT_HOOK_IDENTIFIER}: ")]
+        if foreign:
+            out_errors.append(f"❌ {label}: wrote {foreign!r} to the terminal besides its own lines.")
 
 
 def check_timeshift_boot_hooks(out_errors):
@@ -9074,6 +9816,7 @@ def check_timeshift_boot_hooks(out_errors):
         check_boot_restore_again_after_failed_copy(workdir, out_errors)
         check_boot_restore_undone_after_failed_copy(workdir, out_errors)
         check_boot_restore_write_fails(workdir, out_errors)
+        check_boot_hooks_without_journal(workdir, out_errors)
 
 
 print("🔍 Checking the Timeshift hooks that copy /boot into each btrfs snapshot and write it back at its restore...")

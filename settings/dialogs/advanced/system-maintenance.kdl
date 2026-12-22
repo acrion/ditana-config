@@ -32,9 +32,13 @@ In the Ditana Rescue-System, all snapshots are automatically listed for easy man
     // then finds no modules. These hooks copy /boot into each snapshot and
     // write it back at its restore; the comments in the hooks say how. In
     // rsync mode, on ext4 and xfs, Timeshift copies /boot along with the rest.
+    // Where a copy fails, or a restore leaves /boot as it is, the hooks also
+    // write to the journal and show a notification through notify-desktop:
+    // Timeshift shows their output in a terminal at most.
     arch-packages ""
     files "/etc/timeshift/backup-hooks.d/ditana-boot" \
-          "/etc/timeshift/restore-hooks.d/ditana-boot"
+          "/etc/timeshift/restore-hooks.d/ditana-boot" \
+          "/usr/lib/ditana/notify-desktop"
   }
 - name="install-logrotate" \
   dialog-name="System Maintenance Tools" \
