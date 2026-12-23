@@ -368,8 +368,8 @@ binds {
 
     // Suggested binds for running programs: terminal, app launcher, screen locker.
     Mod+T hotkey-overlay-title="Open a Terminal" { spawn "xdg-terminal-exec"; }
-    Mod+D hotkey-overlay-title="Run an Application" { spawn "rofi" "-show" "combi" "-modes" "combi" "-combi-modes" "drun,run" "-theme" "fancy"; }
-    Alt+F3 hotkey-overlay-title="Run an Application" { spawn "rofi" "-show" "combi" "-modes" "combi" "-combi-modes" "drun,run" "-theme" "fancy"; }
+    Mod+D hotkey-overlay-title="Run an Application" { spawn "rofi" "-show" "combi" "-modes" "combi" "-combi-modes" "drun,run" "-theme" "fancy" "-theme-str" "window { y-offset: 0; }"; }
+    Alt+F3 hotkey-overlay-title="Run an Application" { spawn "rofi" "-show" "combi" "-modes" "combi" "-combi-modes" "drun,run" "-theme" "fancy" "-theme-str" "window { y-offset: 0; }"; }
     Super+Alt+L hotkey-overlay-title="Lock the Screen" { spawn "swaylock" "-f" "-c" "000000"; }
 
     // Use spawn-sh to run a shell command. Do this if you need pipes, multiple commands, etc.
