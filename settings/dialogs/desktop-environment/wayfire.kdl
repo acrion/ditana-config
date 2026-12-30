@@ -23,8 +23,6 @@
           \ // file located in /usr/share/xdg-desktop-portal/.
           "/etc/xdg/xdg-desktop-portal/wayfire-portals.conf"
     arch-packages "wayfire" \
-                  "wayfire-plugins-extra" \
-                  "wf-msg-git" \
                   "wlr-protocols" \
                   "wlr-randr" \
                   "wdisplays-persistent" \ // depends on kanshi

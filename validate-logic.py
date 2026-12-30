@@ -6145,11 +6145,138 @@ def check_window_buttons_package(hits, out_errors):
                           f"from where {WAYBAR_NIRI_CONFIG} has waybar load the window buttons.")
 
 
+# The configuration of Wayfire in the skeleton, the setting that ships it and
+# installs Wayfire, and the directory into which the packages put Wayfire's
+# plugins.
+WAYFIRE_INI = '/etc/skel/.config/wayfire.ini'
+WAYFIRE_SETTING = 'install-wayfire'
+WAYFIRE_PLUGIN_DIR = '/usr/lib/wayfire'
+
+
+def wayfire_ini_value(text, section, option):
+    """The value of OPTION in SECTION of TEXT, the content of a wayfire.ini, as Wayfire reads it, or None where TEXT sets none.
+
+    This follows load_configuration_options_from_string in src/file.cpp of
+    wf-config: a line ends at the first # that no backslash precedes, and \\#
+    stands for #; a line that then ends in a backslash which no other
+    backslash escapes goes on in the next line, without that backslash; a
+    line [NAME] opens the section NAME, the same one again where it repeats,
+    and an option line splits at its first =. A later value replaces an
+    earlier one.
+    """
+    lines, joining = [], False
+    for raw in text.split('\n'):
+        comment = re.search(r'(?<!\\)#', raw)
+        line = (raw if comment is None else raw[:comment.start()]).replace('\\#', '#').rstrip()
+        if joining:
+            lines[-1] += line
+        else:
+            lines.append(line)
+        joining = lines[-1].endswith('\\')
+        if joining:
+            lines[-1] = lines[-1][:-1]
+            joining = not lines[-1].endswith('\\')
+    value, current = None, None
+    for line in map(str.strip, lines):
+        if line.startswith('[') and line.endswith(']'):
+            current = line[1:-1]
+        elif current == section and '=' in line:
+            name, _, rest = line.partition('=')
+            if name.strip() == option:
+                value = rest.strip()
+    return value
+
+
+def wayfire_plugins(text):
+    """The plugins that [core] plugins names in TEXT, the content of a wayfire.ini, in their order.
+
+    Wayfire splits the value at whitespace (reload_dynamic_plugins in
+    src/core/plugin-loader.cpp).
+    """
+    return (wayfire_ini_value(text, 'core', 'plugins') or '').split()
+
+
+def wayfire_plugin_path(plugin):
+    """The file from which Wayfire loads PLUGIN, a name from [core] plugins, on a Ditana system.
+
+    A name that begins with / is the path itself, and any other one stands
+    for libNAME.so in WAYFIRE_PLUGIN_DIR (get_plugin_path_for_name in
+    src/core/plugin-loader.cpp of Wayfire). Wayfire looks first in the
+    directories that WAYFIRE_PLUGIN_PATH names and in three below
+    ~/.local/share/wayfire/, but Ditana sets no such variable and ships
+    nothing there.
+    """
+    return plugin if plugin.startswith('/') else f'{WAYFIRE_PLUGIN_DIR}/lib{plugin}.so'
+
+
+def check_wayfire_ini_reading(out_errors):
+    """What wayfire_plugins() makes of the forms that the plugins line of a wayfire.ini can take.
+
+    The check of the packages behind Wayfire's plugins sees the line only
+    through it. Without the continuation after a backslash, the plugins on
+    the lines that follow would go unchecked; a comment at the end of the
+    line would count as plugins of its own. A backslash inside a comment
+    continues nothing, since wf-config removes the comments before it joins
+    lines, and one that another backslash escapes stays in the value.
+    """
+    expected = {
+        "[core]\nplugins = ipc grid\n": ["ipc", "grid"],
+        "[core]\nplugins = ipc \\\n    grid \\\n    wrot\n": ["ipc", "grid", "wrot"],
+        "[core]\nplugins = ipc # grid\n": ["ipc"],
+        "[core]\nplugins = ipc\\#grid\n": ["ipc#grid"],
+        "[core]\nplugins = ipc # grid \\\nwrot\n": ["ipc"],
+        "[core]\nplugins = ipc \\\\\nwrot\n": ["ipc", "\\"],
+        "  [core]  \n  plugins=ipc\nplugins_more = grid\n": ["ipc"],
+        "[core]\nplugins = ipc\n[move]\nplugins = grid\n": ["ipc"],
+        "[core]\nplugins = ipc\n[move]\n[core]\nplugins = grid\n": ["grid"],
+        "plugins = ipc\n[core]\nxwayland = true\n": [],
+    }
+    for text, plugins in expected.items():
+        if wayfire_plugins(text) != plugins:
+            out_errors.append(f"❌ wayfire_plugins() reads {wayfire_plugins(text)!r} from {text!r}; expected "
+                              f"{plugins!r}.")
+
+
+def check_wayfire_plugin_packages(all_settings, plugins, hits, out_errors):
+    """Every plugin that wayfire.ini loads comes from a package that install-wayfire installs.
+
+    Wayfire leaves out a plugin that it cannot load, writes why to its log
+    and starts all the same, so nothing on screen shows that a key binding or
+    an effect is gone. This sees only whether a package installs the file of
+    a plugin, not whether that file was built for the Wayfire beside it. It
+    would have stayed silent about wayfire-plugins-extra in the Ditana
+    repository, built for Wayfire 0.10 and listed in install-wayfire:
+    Wayfire 0.11 could not even load any of the six of its plugins that
+    wayfire.ini named, since each needs a symbol that Wayfire 0.11 no longer
+    has, and dlopen reports it as an "undefined symbol". The plugins have
+    since left wayfire.ini, and the package install-wayfire. One of them back
+    in the line without its package, or a package that leaves install-wayfire
+    while its plugins stay, would not be sure to be installed with Wayfire.
+    Only the packages that install-wayfire names count, not those they bring
+    along as dependencies, which any update of theirs can drop. PLUGINS are
+    the names in [core] plugins, and HITS is what repository_matches() found,
+    the file of each plugin among its patterns. install-wayfire installs
+    packages from the Ditana repository as well, so this runs only where the
+    file lists hold it.
+    """
+    installed = set(named_setting(all_settings, WAYFIRE_SETTING).get('arch-packages', []))
+    for plugin in plugins:
+        path = wayfire_plugin_path(plugin)
+        packages = sorted(hits[path.lstrip('/')])
+        if not packages:
+            out_errors.append(f"❌ {WAYFIRE_INI} loads the plugin {plugin}, but no package in the repositories "
+                              f"installs {path}: Wayfire starts without it.")
+        elif installed.isdisjoint(packages):
+            out_errors.append(f"❌ {WAYFIRE_INI} loads the plugin {plugin}, which only {' and '.join(packages)} "
+                              f"install{'s' if len(packages) == 1 else ''}, at {path}, and '{WAYFIRE_SETTING}' does "
+                              f"not list {'it' if len(packages) == 1 else 'any of them'} in its arch-packages.")
+
+
 def check_no_extract(all_settings, out_errors):
     """Runs the checks of the NoExtract patterns and of the private copy of the file lists they are compared with.
 
-    The check of the package of the window buttons comes along, since it reads
-    the same file lists.
+    The checks of the package of the window buttons and of the packages of
+    Wayfire's plugins come along, since they read the same file lists.
 
     Returns the user units that the file lists in the repositories hold for
     each package of USER_UNIT_PACKAGES, as repository_matches() finds them,
@@ -6159,6 +6286,9 @@ def check_no_extract(all_settings, out_errors):
     calls = no_extract_calls(all_settings, out_errors)
     check_no_extract_shipped(all_settings, calls, out_errors)
     check_package_databases_path(out_errors)
+    check_wayfire_ini_reading(out_errors)
+    with open(repo_path(WAYFIRE_INI)) as f:
+        plugins = wayfire_plugins(f.read())
     with tempfile.TemporaryDirectory() as workdir:
         check_no_extract_helper(calls, workdir, out_errors)
         check_package_dependencies(workdir, out_errors)
@@ -6167,7 +6297,8 @@ def check_no_extract(all_settings, out_errors):
         if missing:
             skip("pacman-fakeroot", f"No {' and no '.join(missing)} here: skipping the checks of the private copy of "
                  f"the file lists, and of the NoExtract patterns, the dependencies they rest on, the user units of the "
-                 f"portals and of nautilus and the package of the window buttons against the repositories.", out_errors)
+                 f"portals and of nautilus, the package of the window buttons and the packages of Wayfire's plugins "
+                 f"against the repositories.", out_errors)
             return None
         check_file_lists_keep_copy(workdir, out_errors)
         check_file_lists_unreadable(workdir, out_errors)
@@ -6179,9 +6310,11 @@ def check_no_extract(all_settings, out_errors):
             repos["ditana"] = f"Include = {DITANA_MIRRORLIST}"
         else:
             skip("ditana-mirrorlist", f"No {DITANA_MIRRORLIST} here: comparing the NoExtract patterns with the Arch "
-                 f"repositories only, and skipping the check of the package of the window buttons.", out_errors)
+                 f"repositories only, and skipping the checks of the package of the window buttons and of the "
+                 f"packages of Wayfire's plugins.", out_errors)
         patterns = list(dict.fromkeys(p for _, _, ps in calls for p in ps))
         patterns.append(WINDOW_BUTTONS_OPTIONS['module_path'].lstrip('/'))
+        patterns.extend(wayfire_plugin_path(plugin).lstrip('/') for plugin in plugins)
         try:
             hits, files, units, problem = repository_matches(package_databases_path(), repos, patterns,
                                                              USER_UNIT_PACKAGES, workdir)
@@ -6190,8 +6323,8 @@ def check_no_extract(all_settings, out_errors):
             return None
         if problem is not None:
             skip("file-lists", f"{problem}: skipping the checks of the NoExtract patterns, the dependencies they rest "
-                 f"on, the user units of the portals and of nautilus and the package of the window buttons against the "
-                 f"repositories.", out_errors)
+                 f"on, the user units of the portals and of nautilus, the package of the window buttons and the "
+                 f"packages of Wayfire's plugins against the repositories.", out_errors)
             return None
         own = [p for name, _, ps in calls if name == BLOCK_LOCALSEARCH for p in ps]
         check_localsearch_entry_points(own, files, out_errors)
@@ -6199,6 +6332,7 @@ def check_no_extract(all_settings, out_errors):
         check_no_extract_patterns_one_package(calls, hits, out_errors)
         if "ditana" in repos:
             check_window_buttons_package(hits, out_errors)
+            check_wayfire_plugin_packages(all_settings, plugins, hits, out_errors)
         try:
             depends = package_dependencies(package_databases_path(), repos,
                                            {package for package, _, _ in NAUTILUS_DEPENDENCIES})
