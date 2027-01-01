@@ -32,15 +32,22 @@
 # processes still run. Each user gets the notification once, however many such
 # sessions the user holds: they share one session bus.
 #
-# notify-send runs with the uid, the primary group and the supplementary groups
-# of the user, through setpriv, which leaves PAM out, so that no further
-# session is opened, and talks to the session bus of the user at
-# /run/user/UID/bus, where the notification daemon of the desktop listens or
-# D-Bus starts it. It gets nothing of its caller, who runs as root, but stderr,
-# for the line saying why a notification failed: no other file descriptor,
-# stdin and stdout from /dev/null, / as its working directory, and an
-# environment of its own making. The user's other processes may be allowed to
-# trace a process of the user, and with it whatever it holds.
+# notify-send runs as a service of its own, which systemd starts through
+# systemd-run with the uid, the primary group and the supplementary groups of
+# the user, and without PAM, so that no further session is opened; it talks to
+# the session bus of the user at /run/user/UID/bus, where the notification
+# daemon of the desktop listens or D-Bus starts it. The user's other processes
+# may be allowed to trace a process of the user, and with it whatever it
+# holds, and a process that the caller, who runs as root, started itself would
+# hold what the caller holds: its terminal, through which they would read what
+# root types there, as stderr or as the controlling terminal, which /dev/tty
+# opens for any process that has one, the files it holds open, its
+# environment, its working directory and its session keyring. systemd starts
+# the service with nothing of that: stdin is /dev/null, what notify-send writes
+# goes to the journal, it has no controlling terminal, / is its working
+# directory, its environment holds what systemd gives every service and what
+# notify-desktop sets, and it gets a session keyring of its own. That the
+# notification did not reach a user, notify-desktop says itself.
 #
 # The notification is critical, which the specification of desktop
 # notifications keeps for what the user will most likely want to know, and asks
@@ -58,7 +65,12 @@
 # notify-desktop takes 10 seconds at most altogether: whatever it asks logind,
 # the user database and the session bus of each user gets the time that is left
 # of them, so that one that does not answer holds up the caller no longer than
-# that, however many users are at a desktop.
+# that, however many users are at a desktop. That holds also where another
+# process of the user holds notify-send stopped under ptrace, which keeps
+# SIGTERM from it until it lets go: once the time is up, systemd kills
+# notify-send with SIGKILL, which no tracer holds back, and timeout ends
+# systemd-run, which runs as root, out of the user's reach, and would wait for
+# the end of the service as long as the tracer holds on to the dead process.
 #
 # Where nobody is logged in at a desktop, as in the rescue system of the
 # installation medium, it does nothing and ends with 0, also where logind
@@ -116,26 +128,25 @@ done < <(bounded loginctl list-sessions --no-legend 2>/dev/null)
 
 status=0
 for uid in "${!users[@]}"; do
-    name='' gid=''
-    IFS=: read -r name _ _ gid _ < <(bounded getent passwd "$uid")
-    # The subshell closes every file descriptor from 3 on before it starts
-    # notify-send, as the caller may hold any of them open; the one that the
-    # glob reads /proc/self/fd through is closed again by then.
-    if [[ ! $gid =~ ^[0-9]+$ ]] || ! (
-        cd / || exit
-        shopt -s nullglob
-        for fd in /proc/self/fd/*; do
-            fd=${fd##*/}
-            if (( fd > 2 )) && [[ -e /proc/self/fd/$fd ]]; then
-                exec {fd}>&-
-            fi
-        done
-        bounded setpriv --reuid="$uid" --regid="$gid" --init-groups -- \
-            env -i PATH="$PATH" LANG=C.UTF-8 XDG_RUNTIME_DIR="/run/user/$uid" \
-                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-            notify-send --app-name=Ditana --icon=dialog-warning --urgency=critical --expire-time=0 \
-                -- "$title" "$text" </dev/null >/dev/null
-    ); then
+    name=''
+    IFS=: read -r name _ < <(bounded getent passwd "$uid")
+    # systemd-run waits for the service (--wait) and ends with the status of
+    # notify-send, and has systemd unload the service afterwards also where it
+    # failed (--collect): a failed unit would stay, and the system would count
+    # as degraded until someone resets it. It hands on the title and the text
+    # as they stand, as systemd would expand $NAME, ${NAME} and $$ in them
+    # otherwise. The service may run for the time that is left, in
+    # microseconds, reckoned a moment before bounded gives systemd-run what is
+    # left then, and systemd kills notify-send with SIGKILL once that has
+    # passed. What systemd-run says goes to /dev/null: that the notification
+    # did not reach a user, notify-desktop says itself.
+    if [[ -z $name ]] || ! bounded systemd-run --wait --collect --uid="$uid" --expand-environment=no \
+            --property=RuntimeMaxSec="$(( deadline - ${EPOCHREALTIME//[!0-9]/} ))us" \
+            --property=KillSignal=SIGKILL \
+            --setenv=LANG=C.UTF-8 --setenv=XDG_RUNTIME_DIR="/run/user/$uid" \
+            --setenv=DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+            -- notify-send --app-name=Ditana --icon=dialog-warning --urgency=critical --expire-time=0 \
+                -- "$title" "$text" </dev/null >/dev/null 2>/dev/null; then
         printf '%s: the notification did not reach %s.\n' "${0##*/}" "${name:-the user with the uid $uid}" >&2
         status=1
     fi

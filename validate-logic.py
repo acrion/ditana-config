@@ -8436,15 +8436,17 @@ if zpool_errors:
 # logged in at a desktop, for programs that run as root, such as the Timeshift
 # hooks for /boot below.
 #
-# The checks run it with stand-ins for loginctl, getent, setpriv, timeout and
-# notify-send on a PATH that holds nothing else but bash and env, so that no
-# check can reach logind, a session bus or a desktop of the machine that runs
-# them. The stand-ins find the scenario, and write down what they are asked,
-# in the directory they lie in: notify-desktop runs notify-send with an
-# environment of its own making, which holds nothing of the check. They run it
-# as a caller running as root might, with things of its own that are not to
-# reach notify-send: a file open beyond stderr, a file as stdin and a pipe as
-# stdout, a working directory, and a variable in the environment.
+# The checks run it with stand-ins for loginctl, getent, systemd-run, timeout
+# and notify-send on a PATH that holds nothing else but bash, so that no check
+# can reach logind, the service manager, a session bus or a desktop of the
+# machine that runs them. The stand-ins find the scenario, and write down what
+# they are asked, in the directory they lie in: the stand-in for systemd-run
+# starts notify-send as systemd starts a service, with an environment that
+# holds nothing of the check. They run it as a caller running as root might,
+# with things of its own that are not to reach notify-send: a file open beyond
+# stderr, a file as stdin and pipes as stdout and stderr, a terminal as the
+# controlling terminal of its session, a working directory, and variables in
+# the environment.
 # ---------------------------------------------------------------------------
 
 NOTIFY_DESKTOP = '/usr/lib/ditana/notify-desktop'
@@ -8457,25 +8459,51 @@ NOTIFY_DESKTOP = '/usr/lib/ditana/notify-desktop'
 NOTIFY_DESKTOP_LIMIT = 10
 
 # What the stand-in for timeout gives a call at most, in place of the duration
-# it is asked for, so that the check of a session bus that does not answer
-# waits that long and no longer; how much later than NOTIFY_DESKTOP_LIMIT
-# seconds after the start of a run a check lets a call end, for the time that
-# starting notify-desktop and a stand-in takes; and how long a run may take
-# before a check considers it stalled.
+# it is asked for, and the stand-in for systemd-run a service, in place of the
+# time the service may run and of the time it waits for the service to end
+# once it has sent the signal to stop, so that the check of a session bus that
+# does not answer waits that long and no longer; how much later than
+# NOTIFY_DESKTOP_LIMIT seconds after the start of a run a check lets a call or
+# a service end, for the time that starting notify-desktop and a stand-in
+# takes; and how long a run may take before a check considers it stalled.
 NOTIFY_DESKTOP_SHORT_TIMEOUT = 2
 NOTIFY_DESKTOP_SLACK = 1
 NOTIFY_DESKTOP_RUN_TIMEOUT = 30
 
+# How long systemd waits for a service to end once it has sent it KillSignal=,
+# SIGTERM unless set, to stop it, before it sends SIGKILL, where
+# TimeoutStopSec= is not set: DefaultTimeoutStopSec= of systemd.
+SYSTEMD_TIMEOUT_STOP_SEC = 90
+
 # The variable in the environment of the caller that is not to reach
-# notify-send.
+# notify-send; the caller's PATH, the directory of the stand-ins, is not to
+# reach it either.
 NOTIFY_CALLER_VARIABLE = 'DITANA_CHECK_CALLER'
+
+# How the caller comes to hold a terminal as the controlling terminal of its
+# session, as root does at a terminal: started in a session of its own, this
+# Python program makes the terminal at the file descriptor in its first
+# argument the controlling terminal of that session, closes the descriptor,
+# and hands over to the rest of its arguments, notify-desktop and what it is
+# called with. Where the terminal does not become the controlling one, ioctl
+# fails, and the run with it, before notify-desktop starts. It is a program of
+# its own rather than a preexec_fn of subprocess, which is not safe while
+# other threads run, and the checks before may have left some behind.
+NOTIFY_CALLER_AT_TERMINAL = ("import fcntl, os, sys, termios; terminal = int(sys.argv[1]); "
+                             "fcntl.ioctl(terminal, termios.TIOCSCTTY, 0); os.close(terminal); "
+                             "os.execv(sys.argv[2], sys.argv[2:])")
 
 # What the stand-ins have in common: where they lie, and the scenario there;
 # how a stand-in refuses a call it does not expect, with status 2, writing the
-# call down in stray.log; and how one writes down its call in calls.log, with
-# whether it runs under timeout, as the child of a process of that name.
+# call down in stray.log; how one writes down its call in calls.log, with
+# whether it runs under timeout, as the child of a process of that name; and
+# what its process holds of whoever started it: the file descriptors, what
+# stdin, stdout and stderr are, "the journal" for the file that stands in for
+# the journal beside them, and the controlling terminal, as the device number
+# that /proc/self/stat gives for it, 0 where there is none. A stand-in asks
+# that first, while it holds no file of its own open.
 NOTIFY_STAND_IN_PREAMBLE = r'''#!PYTHON -IS
-import json, os, re, sys, time
+import json, os, re, signal, sys, time
 
 here = os.path.dirname(os.path.abspath(sys.argv[0]))
 args = sys.argv[1:]
@@ -8499,6 +8527,21 @@ def log_call():
     with open(os.path.join(here, "calls.log"), "a") as f:
         f.write(json.dumps({"name": os.path.basename(sys.argv[0]), "args": args,
                             "bounded": parent == "timeout"}) + "\n")
+
+
+def target(fd):
+    try:
+        path = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+    return "the journal" if path == os.path.join(here, "journal") else path
+
+
+def holding():
+    fds = sorted(int(fd) for fd in os.listdir("/proc/self/fd") if os.path.exists(f"/proc/self/fd/{fd}"))
+    with open("/proc/self/stat") as f:
+        terminal = int(f.read().rsplit(")", 1)[1].split()[4])
+    return {"fds": fds, "stdin": target(0), "stdout": target(1), "stderr": target(2), "terminal": terminal}
 
 
 '''
@@ -8562,29 +8605,218 @@ name, gid = scenario["users"][args[1]]
 print(f"{name}:x:{args[1]}:{gid}::/home/{name}:/bin/bash")
 '''
 
-# The stand-in for setpriv: it takes --reuid and --regid, with their value
-# after = or as the next argument, and --init-groups; writes down which of them
-# it got, in identity-PID.json beside it, for the process that it hands over
-# to the rest of its arguments, as setpriv does, so that timeout reaches that
-# process; and refuses any other option, or a call without a program.
-SETPRIV_STAND_IN = NOTIFY_STAND_IN_PREAMBLE + r'''
-identity, rest = {}, list(args)
+# The stand-in for systemd-run, which has the service manager start a program
+# as a service of its own. It starts the program as systemd does: from a
+# stand-in for the service manager, which runs in a session of its own, out of
+# reach of whatever ends systemd-run and its process group; in a session of
+# its own as well, with no controlling terminal, / as its working directory,
+# stdin from /dev/null, stdout and stderr to the journal, here the file
+# journal beside it, and no other file descriptor; with an identity that it
+# writes down for that process in identity-PID.json beside it: the uid that
+# --uid names, root without it, the primary group of that user, or the group
+# that --gid names, and the user's supplementary groups for any user but
+# root; and with the environment that systemd gives a service, the user's
+# HOME, USER, LOGNAME and SHELL among it, and what --setenv sets, which takes
+# a variable named without a value from the environment of systemd-run.
+# Unless --expand-environment=no, it expands ${NAME} and $$ in the arguments,
+# and an argument that is $NAME alone into the words of that variable, as
+# systemd does. It finds the program on its own PATH, as systemd-run does.
+# Once the service has run for RuntimeMaxSec=, it sends KillSignal=, SIGTERM
+# unless set, to the service, and SIGKILL once TimeoutStopSec= has passed
+# since, SYSTEMD_TIMEOUT_STOP_SEC unless set, where 0 stands for no limit, as
+# in systemd; it shortens each to NOTIFY_DESKTOP_SHORT_TIMEOUT seconds, as the
+# stand-in for timeout does. A service that failed stays among the failed
+# units, in failed-units.log beside it, unless --collect. With --wait, it
+# ends once the service has ended, as systemd-run does: with 0 where it
+# succeeded, the exit status of the program where it failed with one, 255
+# where a signal ended it, and 1 where its time was up; a user that the user
+# database does not know fails the service with 217, as in systemd. Without
+# --wait, it ends with 0 at once. It writes down each call in systemd-run.log
+# beside it, with what it got: the options, how long the service may run, the
+# signal that ends it then, how long it waits for it after that, in seconds,
+# None for no limit, the variables, the program and its arguments, and when it
+# was asked; and it refuses any other option or property, and a call without
+# a program.
+SYSTEMD_RUN_STAND_IN = NOTIFY_STAND_IN_PREAMBLE + r'''
+log_call()
+asked = time.monotonic()
+
+
+def seconds(span):
+    if span == "infinity":
+        return None
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(us|ms|s|min)?", span)
+    if match is None:
+        refuse()
+    return float(match.group(1)) * {"us": 1e-6, "ms": 1e-3, "s": 1, "min": 60, None: 1}[match.group(2)]
+
+
+def signal_number(name):
+    try:
+        return int(name) if name.isdigit() else int(signal.Signals[name if name.startswith("SIG") else "SIG" + name])
+    except KeyError:
+        refuse()
+
+
+options = {"wait": False, "collect": False, "expand": True, "uid": None, "gid": None}
+properties = {"RuntimeMaxSec": "infinity", "KillSignal": "SIGTERM", "TimeoutStopSec": "TIMEOUT_STOP_SEC"}
+variables, rest = {}, list(args)
 while rest and rest[0].startswith("-"):
     option = rest.pop(0)
     if option == "--":
         break
-    name, _, value = option.partition("=")
-    if name in ("--reuid", "--regid"):
-        identity[name[2:]] = value or (rest.pop(0) if rest else refuse())
-    elif option == "--init-groups":
-        identity["init-groups"] = True
+    name, eq, value = option.partition("=")
+    if name in ("--uid", "--gid", "--property", "-p", "--setenv", "-E", "--expand-environment") and not eq:
+        value = rest.pop(0) if rest else refuse()
+    if option == "--wait":
+        options["wait"] = True
+    elif option in ("--collect", "-G"):
+        options["collect"] = True
+    elif option in ("--quiet", "-q"):
+        pass
+    elif name in ("--uid", "--gid"):
+        options[name[2:]] = value
+    elif name == "--expand-environment" and value in ("yes", "no"):
+        options["expand"] = value == "yes"
+    elif name in ("--property", "-p") and "=" in value and value.partition("=")[0] in properties:
+        key, _, setting = value.partition("=")
+        properties[key] = setting
+    elif name in ("--setenv", "-E"):
+        key, eq, setting = value.partition("=")
+        if eq:
+            variables[key] = setting
+        elif key in os.environ:
+            variables[key] = os.environ[key]
     else:
         refuse()
 if not rest:
     refuse()
-with open(os.path.join(here, f"identity-{os.getpid()}.json"), "w") as f:
-    json.dump(identity, f)
-os.execvp(rest[0], rest)
+runtime_max, kill_signal = seconds(properties["RuntimeMaxSec"]), signal_number(properties["KillSignal"])
+stop_timeout = seconds(properties["TimeoutStopSec"]) or None
+with open(os.path.join(here, "systemd-run.log"), "a") as f:
+    f.write(json.dumps({**options, "runtime_max": runtime_max, "kill_signal": kill_signal,
+                        "stop_timeout": stop_timeout, "variables": variables, "argv": rest, "at": asked}) + "\n")
+
+program = rest[0]
+if "/" not in program:
+    program = next((os.path.join(d, program) for d in os.environ.get("PATH", "").split(":")
+                    if d and os.access(os.path.join(d, program), os.X_OK)), None)
+    if program is None:
+        print(f"Failed to find executable {rest[0]}: No such file or directory", file=sys.stderr)
+        sys.exit(1)
+uid = options["uid"] or "0"
+if not uid.isdigit():
+    uid = next((key for key, (user_name, _) in scenario["users"].items() if user_name == uid), "unknown")
+user = ["root", "0"] if uid == "0" else scenario["users"].get(uid)
+if user is not None:
+    identity = {"uid": uid, "gid": options["gid"] or user[1], "init-groups": uid != "0"}
+    environment = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/bin", "INVOCATION_ID": "5ca1ab1e" * 4}
+    if options["uid"] is not None:
+        environment.update(HOME=f"/home/{user[0]}", USER=user[0], LOGNAME=user[0], SHELL="/bin/bash")
+    environment.update(variables)
+
+
+def replaced(match):
+    return "$" if match.group(1) is None else environment.get(match.group(1), "")
+
+
+def expanded(words):
+    result = []
+    for word in words:
+        alone = re.fullmatch(r"\$([A-Za-z_][A-Za-z0-9_]*)", word)
+        if alone:
+            result += environment.get(alone.group(1), "").split()
+        else:
+            result.append(re.sub(r"\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)\}", replaced, word))
+    return result
+
+
+def stop(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+
+def wait(pid, limit):
+    end = None if limit is None else time.monotonic() + min(limit, SHORT_TIMEOUT)
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return status
+        if end is not None and time.monotonic() >= end:
+            return None
+        time.sleep(0.01)
+
+
+def failed(outcome):
+    if not options["collect"]:
+        with open(os.path.join(here, "failed-units.log"), "a") as f:
+            f.write(json.dumps({"uid": uid, "outcome": outcome}) + "\n")
+    return outcome
+
+
+def manage():
+    if user is None:
+        return failed("exit 217")
+    argv = [program] + (expanded(rest[1:]) if options["expand"] else rest[1:])
+    service = os.fork()
+    if service == 0:
+        try:
+            with open(os.path.join(here, f"identity-{os.getpid()}.json"), "w") as f:
+                json.dump(identity, f)
+            os.setsid()
+            os.chdir("/")
+            os.dup2(os.open("/dev/null", os.O_RDONLY), 0)
+            journal = os.open(os.path.join(here, "journal"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            os.dup2(journal, 1)
+            os.dup2(journal, 2)
+            for fd in os.listdir("/proc/self/fd"):
+                if int(fd) > 2:
+                    try:
+                        os.close(int(fd))
+                    except OSError:
+                        pass
+            os.execve(argv[0], argv, {**environment, "SYSTEMD_EXEC_PID": str(os.getpid())})
+        finally:
+            os._exit(203)
+    status = wait(service, runtime_max)
+    if status is None:
+        stop(service, kill_signal)
+        if kill_signal != signal.SIGKILL:
+            stop(service, signal.SIGCONT)
+            if wait(service, stop_timeout) is not None:
+                return failed("timeout")
+        stop(service, signal.SIGKILL)
+        os.waitpid(service, 0)
+        return failed("timeout")
+    if os.WIFSIGNALED(status):
+        return failed(f"signal {os.WTERMSIG(status)}")
+    if os.WEXITSTATUS(status):
+        return failed(f"exit {os.WEXITSTATUS(status)}")
+    return "exit 0"
+
+
+reader, writer = os.pipe()
+if os.fork() == 0:
+    os.close(reader)
+    os.setsid()
+    outcome = manage()
+    try:
+        os.write(writer, outcome.encode())
+    except OSError:
+        pass
+    os._exit(0)
+os.close(writer)
+if not options["wait"]:
+    sys.exit(0)
+outcome = os.read(reader, 64).decode().split()
+if outcome[:1] == ["exit"]:
+    sys.exit(int(outcome[1]))
+sys.exit(255 if outcome[:1] == ["signal"] else 1)
 '''
 
 # The stand-in for timeout: it writes down the duration it is asked for, in
@@ -8603,26 +8835,19 @@ os.execv("REAL_TIMEOUT", ["timeout", str(min(duration, SHORT_TIMEOUT))] + args[1
 '''
 
 # The stand-in for notify-send: it writes down its arguments, the identity
-# that setpriv gave its process, None where it runs as whoever called it, the
-# session bus it would talk to, and what it got from whoever started it: the
-# file descriptors it holds, what stdin and stdout are, its working directory
-# and the names in its environment; one JSON object per call in
-# notify-send.log beside it. For a uid that the scenario lists in "failing" it
-# fails as notify-send does where no notification daemon can be started; for
-# one in "hanging" it waits a minute first, as where the session bus does not
-# answer.
+# that the stand-in for systemd-run gave its process, None where something
+# else started it, the session bus it would talk to, and what it got from
+# whoever started it: the file descriptors it holds, what stdin, stdout and
+# stderr are, its controlling terminal, its working directory and its
+# environment; one JSON object per call in notify-send.log beside it. For a
+# uid that the scenario lists in "failing" it fails as notify-send does where
+# no notification daemon can be started; for one in "hanging" it waits a
+# minute first, as where the session bus does not answer; and for one in
+# "traced" it waits a minute taking no notice of SIGTERM, as where another
+# process of the user holds it stopped under ptrace, which keeps every signal
+# from it but SIGKILL until the tracer lets go.
 NOTIFY_SEND_STAND_IN = NOTIFY_STAND_IN_PREAMBLE + r'''
-held = sorted(int(fd) for fd in os.listdir("/proc/self/fd") if os.path.exists(f"/proc/self/fd/{fd}"))
-
-
-def target(fd):
-    try:
-        return os.readlink(f"/proc/self/fd/{fd}")
-    except OSError:
-        return None
-
-
-log_call()
+held = holding()
 try:
     with open(os.path.join(here, f"identity-{os.getpid()}.json")) as f:
         identity = json.load(f)
@@ -8630,9 +8855,11 @@ except FileNotFoundError:
     identity = None
 with open(os.path.join(here, "notify-send.log"), "a") as f:
     f.write(json.dumps({"argv": args, "identity": identity, "bus": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
-                        "fds": held, "stdin": target(0), "stdout": target(1), "cwd": os.getcwd(),
-                        "environment": sorted(os.environ)}) + "\n")
-uid = identity.get("reuid") if identity else None
+                        **held, "cwd": os.getcwd(), "environment": dict(os.environ)}) + "\n")
+uid = identity.get("uid") if identity else None
+if uid in scenario["traced"]:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    time.sleep(60)
 if uid in scenario["hanging"]:
     time.sleep(60)
 if uid in scenario["failing"]:
@@ -8686,50 +8913,68 @@ NOTIFY_TITLE = 'Timeshift: /boot'
 NOTIFY_TEXT = '--help is not an option here: a text that begins with dashes.'
 
 
-def notify_desktop_run(workdir, sessions, args=(NOTIFY_TITLE, NOTIFY_TEXT), failing=(), hanging=()):
-    """Runs notify-desktop with ARGS, where logind holds SESSIONS, and where notify-send fails for the uids in FAILING and hangs for those in HANGING, as a caller running as root might.
+def notify_desktop_run(workdir, sessions, args=(NOTIFY_TITLE, NOTIFY_TEXT), failing=(), hanging=(), traced=()):
+    """Runs notify-desktop with ARGS, where logind holds SESSIONS, and where notify-send fails for the uids in FAILING, hangs for those in HANGING, and hangs taking no notice of SIGTERM for those in TRACED, as a caller running as root might.
 
     The caller holds a file open as a descriptor beyond stderr, gives
-    notify-desktop a file as stdin and a pipe as stdout, runs it in a
-    directory of its own, and has NOTIFY_CALLER_VARIABLE in its environment.
+    notify-desktop a file as stdin and pipes as stdout and stderr, runs it in
+    a session of its own with a terminal as its controlling terminal and in a
+    directory of its own, and has NOTIFY_CALLER_VARIABLE and its PATH in its
+    environment.
 
-    Returns the exit status, stdout and stderr; "sent", the calls of
-    notify-send as the stand-in writes them down; "calls", the calls of
-    loginctl, getent and notify-send, with whether each ran under timeout;
-    "timeouts", the calls of timeout, with the duration each was asked for and
-    the time it was asked, in seconds after the start of the run; and "stray",
-    the calls that a stand-in refused. Returns None where it did not end within
-    NOTIFY_DESKTOP_RUN_TIMEOUT seconds.
+    Returns the exit status, stdout and stderr; "caller", the variables of
+    the caller's environment; "sent", the calls of notify-send as the
+    stand-in writes them down; "calls", the calls of loginctl, getent and
+    systemd-run, with whether each ran under timeout; "timeouts", the calls
+    of timeout, with the duration each was asked for and the time it was
+    asked, in seconds after the start of the run; "services", the calls of
+    systemd-run as its stand-in writes them down, with the time each was
+    asked, likewise; "failed_units", the services that failed and stayed
+    among the failed units; and "stray", the calls that a stand-in refused.
+    Returns None where it did not end within NOTIFY_DESKTOP_RUN_TIMEOUT
+    seconds.
     """
     stubs = tempfile.mkdtemp(dir=workdir)
     timeout_source = TIMEOUT_STAND_IN.replace("REAL_TIMEOUT", shutil.which("timeout"), 1)
     timeout_source = timeout_source.replace("SHORT_TIMEOUT", str(NOTIFY_DESKTOP_SHORT_TIMEOUT), 1)
+    systemd_run_source = SYSTEMD_RUN_STAND_IN.replace("TIMEOUT_STOP_SEC", str(SYSTEMD_TIMEOUT_STOP_SEC), 1)
+    systemd_run_source = systemd_run_source.replace("SHORT_TIMEOUT", str(NOTIFY_DESKTOP_SHORT_TIMEOUT), 1)
     for name, source in (("loginctl", LOGINCTL_STAND_IN), ("getent", GETENT_STAND_IN),
-                         ("setpriv", SETPRIV_STAND_IN), ("timeout", timeout_source),
+                         ("systemd-run", systemd_run_source), ("timeout", timeout_source),
                          ("notify-send", NOTIFY_SEND_STAND_IN)):
         write_file(os.path.join(stubs, name), source.replace("PYTHON", sys.executable, 1))
         os.chmod(os.path.join(stubs, name), 0o755)
-    for tool in ("bash", "env"):
-        os.symlink(shutil.which(tool), os.path.join(stubs, tool))
+    os.symlink(shutil.which("bash"), os.path.join(stubs, "bash"))
     write_file(os.path.join(stubs, "scenario.json"), json.dumps({
-        "sessions": sessions, "users": NOTIFY_USERS,
-        "failing": [str(uid) for uid in failing], "hanging": [str(uid) for uid in hanging],
+        "sessions": sessions, "users": NOTIFY_USERS, "failing": [str(uid) for uid in failing],
+        "hanging": [str(uid) for uid in hanging], "traced": [str(uid) for uid in traced],
     }))
+    caller = {"PATH": stubs, NOTIFY_CALLER_VARIABLE: "root"}
+    # The two ends of the caller's terminal: the one that a terminal emulator
+    # would hold, and the one that the caller gets.
+    emulator, terminal = os.openpty()
     with open(os.path.join(stubs, "held-by-the-caller"), "w") as held, \
             open(os.path.join(stubs, "scenario.json")) as stdin:
         started = time.monotonic()
         try:
-            res = subprocess.run([os.path.abspath(repo_path(NOTIFY_DESKTOP)), *args],
-                                 env={"PATH": stubs, NOTIFY_CALLER_VARIABLE: "root"}, cwd=stubs, stdin=stdin,
-                                 pass_fds=(held.fileno(),), capture_output=True, text=True,
-                                 timeout=NOTIFY_DESKTOP_RUN_TIMEOUT)
+            res = subprocess.run([sys.executable, "-IS", "-c", NOTIFY_CALLER_AT_TERMINAL, str(terminal),
+                                  os.path.abspath(repo_path(NOTIFY_DESKTOP)), *args],
+                                 env=caller, cwd=stubs, stdin=stdin,
+                                 pass_fds=(held.fileno(), terminal), start_new_session=True, capture_output=True,
+                                 text=True, timeout=NOTIFY_DESKTOP_RUN_TIMEOUT)
         except subprocess.TimeoutExpired:
             return None
+        finally:
+            os.close(terminal)
+            os.close(emulator)
     timeouts = [json.loads(line) for line in read_lines(os.path.join(stubs, "timeout.log"))]
-    return {"status": res.returncode, "stdout": res.stdout, "stderr": res.stderr,
+    services = [json.loads(line) for line in read_lines(os.path.join(stubs, "systemd-run.log"))]
+    return {"status": res.returncode, "stdout": res.stdout, "stderr": res.stderr, "caller": caller,
             "sent": [json.loads(line) for line in read_lines(os.path.join(stubs, "notify-send.log"))],
             "calls": [json.loads(line) for line in read_lines(os.path.join(stubs, "calls.log"))],
             "timeouts": [{**call, "at": call["at"] - started} for call in timeouts],
+            "services": [{**call, "at": call["at"] - started} for call in services],
+            "failed_units": [json.loads(line) for line in read_lines(os.path.join(stubs, "failed-units.log"))],
             "stray": [json.loads(line) for line in read_lines(os.path.join(stubs, "stray.log"))]}
 
 
@@ -8755,17 +9000,25 @@ def expect_notify_desktop_run(label, run, out_errors, status=0):
 
 
 def notify_time_faults(run):
-    """What is wrong with the time that RUN gave what it asked: every call of loginctl, getent and notify-send ran under timeout, and timeout ended each NOTIFY_DESKTOP_LIMIT seconds after the start of the run at the latest, give or take NOTIFY_DESKTOP_SLACK."""
+    """What is wrong with the time that RUN gave what it asked: every call of loginctl, getent and systemd-run ran under timeout, timeout ended each NOTIFY_DESKTOP_LIMIT seconds after the start of the run at the latest, give or take NOTIFY_DESKTOP_SLACK, and systemd would have ended the service of notify-send by then as well, also one that takes no notice of SIGTERM."""
     faults = [f"ran {call['name']} {call['args']!r} without timeout" for call in run["calls"] if not call["bounded"]]
     for call in run["timeouts"]:
         if call["at"] + call["duration"] > NOTIFY_DESKTOP_LIMIT + NOTIFY_DESKTOP_SLACK:
             faults.append(f"gave {call['program']} {call['duration']} s through timeout {call['at']:.1f} s after its "
                           f"start, which ends after the {NOTIFY_DESKTOP_LIMIT} s it has altogether")
+    for service in run["services"]:
+        end = service["at"] + (float("inf") if service["runtime_max"] is None else service["runtime_max"])
+        if service["kill_signal"] != signal.SIGKILL:
+            end += float("inf") if service["stop_timeout"] is None else service["stop_timeout"]
+        if end > NOTIFY_DESKTOP_LIMIT + NOTIFY_DESKTOP_SLACK:
+            faults.append(f"had systemd run {service['argv'][0]} as the uid {service['uid']} until {end:.1f} s after "
+                          f"its start, where that takes no notice of SIGTERM, which ends after the "
+                          f"{NOTIFY_DESKTOP_LIMIT} s it has altogether")
     return faults
 
 
 def check_notify_desktop_reaches_desktop_users(workdir, out_errors):
-    """Every user logged in at a desktop gets the notification once, as a critical one that does not expire, on the user's own session bus, from notify-send running with the user's uid and groups, and nobody else gets it.
+    """Every user logged in at a desktop gets the notification once, as a critical one that does not expire, on the user's own session bus, from notify-send, which systemd starts as a service of its own with the user's uid and groups, and nobody else gets it.
 
     The hooks that use it run as root, and a session bus serves its own user
     alone: notify-send has to run as that user and talk to the bus at
@@ -8779,16 +9032,17 @@ def check_notify_desktop_reaches_desktop_users(workdir, out_errors):
     COSMIC hides one that does not ask so after a few seconds, critical or
     not. The title and the text come after --, so that a text beginning with
     dashes is not taken for an option. Everything that notify-desktop asks
-    runs under timeout.
+    runs under timeout, and the service of notify-send ends by the time that
+    is up.
     """
     run = notify_desktop_run(workdir, {**DESKTOP_SESSIONS, **OTHER_SESSIONS})
     if not expect_notify_desktop_run("users at desktops", run, out_errors):
         return
-    expected = {uid: {"reuid": uid, "regid": NOTIFY_USERS[uid][1], "init-groups": True}
+    expected = {uid: {"uid": uid, "gid": NOTIFY_USERS[uid][1], "init-groups": True}
                 for uid in ("1000", "1001", "1004")}
     got = {}
     for call in run["sent"]:
-        uid = (call["identity"] or {}).get("reuid")
+        uid = (call["identity"] or {}).get("uid")
         if uid in got:
             out_errors.append(f"❌ notify-desktop, users at desktops: notified the uid {uid} more than once.")
         got[uid] = call
@@ -8840,15 +9094,48 @@ def check_notify_desktop_escapes_markup(workdir, out_errors):
                               f"expected {expected!r}.")
 
 
+def check_notify_desktop_keeps_dollar_signs(workdir, out_errors):
+    """notify-desktop passes on a title and a text with $ in them as they stand.
+
+    systemd expands ${NAME} and $$ in the arguments of a service, and an
+    argument that is $NAME alone into the words of that variable, unless
+    systemd-run asks it not to (--expand-environment=no). In a virtual machine
+    with systemd 262, the arguments "a ${HOME} b", "$$" and "$HOME" of a
+    service started as root reached the program as "a  b", "$" and nothing
+    at all. A title or a text is no command line, and shows as it is written.
+    """
+    title, text = "$USER", "${HOME} and $$ stay as they are, and so does $HOME"
+    run = notify_desktop_run(workdir, DESKTOP_SESSIONS, args=(title, text))
+    if not expect_notify_desktop_run("dollar signs", run, out_errors):
+        return
+    if not run["sent"]:
+        out_errors.append("❌ notify-desktop, dollar signs: notified nobody.")
+    for call in run["sent"]:
+        if call["argv"][-3:] != ["--", title, text]:
+            out_errors.append(f"❌ notify-desktop, dollar signs: ran notify-send with {call['argv'][-3:]!r} at its "
+                              f"end; expected {['--', title, text]!r}.")
+
+
 def check_notify_desktop_leaves_the_caller_behind(workdir, out_errors):
-    """notify-send gets nothing of its caller but stderr: no other file descriptor, stdin and stdout from /dev/null, / as its working directory, and no variable of the caller's environment.
+    """notify-send gets nothing of its caller, as systemd starts it as a service of its own: stdin from /dev/null, stdout and stderr to the journal, no other file descriptor, no controlling terminal, / as its working directory, and no variable of the caller's environment, its PATH among them.
 
     The caller runs as root, and notify-send as the user, whose other
     processes may be allowed to trace it, as with Ditana's option for
     kernel.yama.ptrace_scope=0, and to use whatever it holds: a file of root's
     left open, a terminal or a pipe of root's, or a directory that the user
-    could not enter otherwise. stderr stays, for the line saying why a
-    notification failed.
+    could not enter otherwise. Through root's terminal, as stderr or as the
+    controlling terminal, which /dev/tty opens for any process that has one,
+    another process of the user would read what root types there:
+    pidfd_getfd hands it a copy of stderr. notify-desktop used to run
+    notify-send itself, through setpriv, and to take these away one by one:
+    stderr and the controlling terminal stayed with it at first, and root's
+    session keyring, which the user's processes could read and add keys to
+    through it, to the end, as whatever nobody takes away stays with a
+    process that root's process starts. A service that systemd starts holds
+    none of them, and gets a session keyring of its own. The caller here
+    holds a terminal as the controlling terminal of its session, as root does
+    at one, and the stand-in for systemd-run starts notify-send as systemd
+    does, from what notify-desktop asks of it.
     """
     run = notify_desktop_run(workdir, DESKTOP_SESSIONS)
     if not expect_notify_desktop_run("the caller's things", run, out_errors):
@@ -8859,15 +9146,38 @@ def check_notify_desktop_leaves_the_caller_behind(workdir, out_errors):
         faults = []
         if call["fds"] != [0, 1, 2]:
             faults.append(f"held the file descriptors {call['fds']!r}; expected 0, 1 and 2 alone")
-        for stream in ("stdin", "stdout"):
-            if call[stream] != "/dev/null":
-                faults.append(f"had {call[stream]!r} as {stream}; expected /dev/null")
+        for stream, expected in (("stdin", "/dev/null"), ("stdout", "the journal"), ("stderr", "the journal")):
+            if call[stream] != expected:
+                faults.append(f"had {call[stream]!r} as {stream}; expected {expected}")
+        if call["terminal"]:
+            faults.append("held a controlling terminal")
         if call["cwd"] != "/":
             faults.append(f"ran in {call['cwd']!r}; expected /")
-        if NOTIFY_CALLER_VARIABLE in call["environment"]:
-            faults.append(f"got {NOTIFY_CALLER_VARIABLE} from the environment of the caller")
+        for name, value in run["caller"].items():
+            if call["environment"].get(name) == value:
+                faults.append(f"got {name}={value} from the environment of the caller")
         for fault in faults:
             out_errors.append(f"❌ notify-desktop, the caller's things: notify-send {fault}.")
+
+
+def check_notify_desktop_leaves_no_failed_unit(workdir, out_errors):
+    """Where notify-send fails, its service leaves no failed unit behind.
+
+    systemd keeps a service that failed loaded, in the state failed, until
+    someone resets it, unless it is to unload it then as well (--collect):
+    systemctl --failed lists it, and the system counts as degraded. In a
+    virtual machine with systemd 262, one systemd-run --wait false was enough
+    for systemctl is-system-running to say degraded. A notification that did
+    not reach a user is no failure of the system, and notify-desktop reports
+    it itself.
+    """
+    run = notify_desktop_run(workdir, DESKTOP_SESSIONS, failing=(1000,))
+    if not expect_notify_desktop_run("failed units", run, out_errors, status=1):
+        return
+    if not run["services"]:
+        out_errors.append("❌ notify-desktop, failed units: had systemd start no service.")
+    if run["failed_units"]:
+        out_errors.append(f"❌ notify-desktop, failed units: left {run['failed_units']!r} among the failed units.")
 
 
 def check_notify_desktop_nobody_at_desktop(workdir, out_errors):
@@ -8888,25 +9198,31 @@ def check_notify_desktop_nobody_at_desktop(workdir, out_errors):
 
 
 def check_notify_desktop_failures(workdir, out_errors):
-    """Where the notification does not reach a user, notify-desktop still notifies the others, names each user it did not reach on stderr, and ends with 1; where a session bus does not answer, the others get what is left of NOTIFY_DESKTOP_LIMIT seconds altogether.
+    """Where the notification does not reach a user, notify-desktop still notifies the others, names each user it did not reach on stderr, and ends with 1; where a session bus does not answer, or another process of the user holds notify-send stopped under ptrace, the others get what is left of NOTIFY_DESKTOP_LIMIT seconds altogether.
 
     notify-send fails where no notification daemon answers, and a user may
     have no entry in /etc/passwd by the time it runs. Where the session bus
-    of a user does not answer, timeout ends notify-send once the time is up,
-    here after NOTIFY_DESKTOP_SHORT_TIMEOUT seconds: a Timeshift hook that
-    shows a notification would otherwise wait as long as the bus does, and
-    Timeshift with it. The limit holds for the whole run, not for each user:
-    two buses that do not answer, alice's and carol's, would hold up the
+    of a user does not answer, systemd kills notify-send once the time is up,
+    and timeout ends systemd-run, here after NOTIFY_DESKTOP_SHORT_TIMEOUT
+    seconds: a Timeshift hook that shows a notification would otherwise wait
+    as long as the bus does, and Timeshift with it. The user's other
+    processes may also hold notify-send stopped under ptrace, which keeps
+    every signal from it but SIGKILL until they let go, as carol's
+    notify-send takes no notice of SIGTERM here: in a virtual machine, a
+    notify-send held for 25 seconds held up notify-desktop for 25 seconds
+    while it still ran notify-send itself, through timeout, which sends
+    SIGTERM and then waits. The limit holds for the whole run, not for each
+    user: alice and carol, whom it does not reach in time, would hold up the
     caller twice as long otherwise, and whichever comes first, a call follows
     it that has to make do with what is left.
     """
     sessions = dict(DESKTOP_SESSIONS)
     sessions["9"] = {"User": 1005, "Name": "erin", "Class": "user", "Type": "wayland", "State": "active"}
     sessions["10"] = {"User": 1003, "Name": "carol", "Class": "user", "Type": "wayland", "State": "active"}
-    run = notify_desktop_run(workdir, sessions, failing=(1000,), hanging=(1001, 1003))
+    run = notify_desktop_run(workdir, sessions, failing=(1000,), hanging=(1001,), traced=(1003,))
     if not expect_notify_desktop_run("users it does not reach", run, out_errors, status=1):
         return
-    reached = [call for call in run["sent"] if (call["identity"] or {}).get("reuid") == "1004"]
+    reached = [call for call in run["sent"] if (call["identity"] or {}).get("uid") == "1004"]
     if len(reached) != 1:
         out_errors.append(f"❌ notify-desktop, users it does not reach: notified dave {len(reached)} times, the "
                           f"one user whose bus answers; expected once.")
@@ -8933,7 +9249,9 @@ def check_notify_desktop(out_errors):
     with tempfile.TemporaryDirectory() as workdir:
         check_notify_desktop_reaches_desktop_users(workdir, out_errors)
         check_notify_desktop_escapes_markup(workdir, out_errors)
+        check_notify_desktop_keeps_dollar_signs(workdir, out_errors)
         check_notify_desktop_leaves_the_caller_behind(workdir, out_errors)
+        check_notify_desktop_leaves_no_failed_unit(workdir, out_errors)
         check_notify_desktop_nobody_at_desktop(workdir, out_errors)
         check_notify_desktop_failures(workdir, out_errors)
         check_notify_desktop_usage(workdir, out_errors)
