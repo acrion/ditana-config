@@ -102,7 +102,19 @@
                    "systemctl --user stop xdg-desktop-portal-wlr.service 2>/dev/null" \
                    "systemctl --user stop org.freedesktop.impl.portal.desktop.cosmic.service 2>/dev/null" \
                    "systemctl --user stop 'dbus-*-org.gnome.Nautilus@*.service' 2>/dev/null" \
-                   "systemctl --user stop 'dbus-*-org.freedesktop.FileManager1@*.service' 2>/dev/null"
+                   "systemctl --user stop 'dbus-*-org.freedesktop.FileManager1@*.service' 2>/dev/null" \
+                   \ // The user units of xfce4-notifyd, the notification daemon of XFCE, and of mako, that of
+                   \ // niri and Wayfire, both declare BusName=org.freedesktop.Notifications, and systemd
+                   \ // loads only one unit per bus name. xfce4-notifyd ends with status 1 once X is gone, and
+                   \ // with lingering enabled, its unit stays loaded as failed beyond the logout: in the next
+                   \ // niri or Wayfire session, systemd refused mako, and no notification arrived. A stop
+                   \ // leaves a failed unit failed, so each unit is reset after its stop, which unloads it.
+                   \ // xfce4-notifyd comes first, being the one that a logout leaves behind: while it is
+                   \ // loaded, systemd refuses mako even for the stop and writes that to the journal.
+                   "systemctl --user stop xfce4-notifyd.service 2>/dev/null" \
+                   "systemctl --user reset-failed xfce4-notifyd.service 2>/dev/null" \
+                   "systemctl --user stop mako.service 2>/dev/null" \
+                   "systemctl --user reset-failed mako.service 2>/dev/null"
     autostart {
         - "" "/usr/lib/ditana/first-login"
     }

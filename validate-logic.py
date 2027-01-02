@@ -5072,13 +5072,23 @@ NAUTILUS_DEPENDENCIES = (
 # packages: install-desktop-environment stops the portal frontend and the user
 # units of the portal backends at every login, and it stops nautilus via the
 # transient unit under which dbus-broker runs it, provided nautilus does not
-# bring its own user unit. The checks for those lines follow the routing checks.
+# bring its own user unit. It stops and resets the user units of the notification
+# daemons as well. The checks for those lines follow the routing checks.
 USER_UNIT_DIR = 'usr/lib/systemd/user/'
 PORTAL_FRONTEND = 'xdg-desktop-portal'
 PORTAL_BACKENDS = ('xdg-desktop-portal-gtk', 'xdg-desktop-portal-gnome', 'xdg-desktop-portal-wlr',
                    'xdg-desktop-portal-cosmic')
 NAUTILUS = 'nautilus'
-USER_UNIT_PACKAGES = (PORTAL_FRONTEND, *PORTAL_BACKENDS, NAUTILUS)
+# The notification daemon of each desktop, with the setting that installs it and
+# the user unit it runs under, in the order in which the login-commands stop
+# them. cosmic-notifications has no unit: cosmic-session starts it itself.
+NOTIFICATION_DAEMONS = (
+    ('install-xfce', 'xfce4-notifyd', 'xfce4-notifyd.service'),
+    ('install-niri-or-wayfire', 'mako', 'mako.service'),
+    ('install-cosmic', 'cosmic-notifications', None),
+)
+USER_UNIT_PACKAGES = (PORTAL_FRONTEND, *PORTAL_BACKENDS, NAUTILUS,
+                      *(package for _, package, _ in NOTIFICATION_DAEMONS))
 ARCH_MIRRORLIST = '/etc/pacman.d/mirrorlist'
 DITANA_MIRRORLIST = '/etc/pacman.d/ditana-mirrorlist'
 REPO_SYNC_TIMEOUT = 600
@@ -6280,8 +6290,8 @@ def check_no_extract(all_settings, out_errors):
 
     Returns the user units that the file lists in the repositories hold for
     each package of USER_UNIT_PACKAGES, as repository_matches() finds them,
-    for the checks of the lines that stop the portals at login; None where
-    the file lists are skipped or fail.
+    for the checks of the lines that stop the portals and the notification
+    daemons at login; None where the file lists are skipped or fail.
     """
     calls = no_extract_calls(all_settings, out_errors)
     check_no_extract_shipped(all_settings, calls, out_errors)
@@ -6297,8 +6307,8 @@ def check_no_extract(all_settings, out_errors):
         if missing:
             skip("pacman-fakeroot", f"No {' and no '.join(missing)} here: skipping the checks of the private copy of "
                  f"the file lists, and of the NoExtract patterns, the dependencies they rest on, the user units of the "
-                 f"portals and of nautilus, the package of the window buttons and the packages of Wayfire's plugins "
-                 f"against the repositories.", out_errors)
+                 f"portals, of nautilus and of the notification daemons, the package of the window buttons and the "
+                 f"packages of Wayfire's plugins against the repositories.", out_errors)
             return None
         check_file_lists_keep_copy(workdir, out_errors)
         check_file_lists_unreadable(workdir, out_errors)
@@ -6323,8 +6333,8 @@ def check_no_extract(all_settings, out_errors):
             return None
         if problem is not None:
             skip("file-lists", f"{problem}: skipping the checks of the NoExtract patterns, the dependencies they rest "
-                 f"on, the user units of the portals and of nautilus, the package of the window buttons and the "
-                 f"packages of Wayfire's plugins against the repositories.", out_errors)
+                 f"on, the user units of the portals, of nautilus and of the notification daemons, the package of the "
+                 f"window buttons and the packages of Wayfire's plugins against the repositories.", out_errors)
             return None
         own = [p for name, _, ps in calls if name == BLOCK_LOCALSEARCH for p in ps]
         check_localsearch_entry_points(own, files, out_errors)
@@ -6857,20 +6867,21 @@ def shell_commands(line):
     return [*commands, (line[start:], always)]
 
 
-def stop_calls(lines):
-    """The units or patterns named by each systemctl --user stop in LINES that always runs, one list per such command.
+def systemctl_calls(lines):
+    """Each systemctl --user command in LINES that always runs, as (verb, units or patterns), in their order.
 
     Each line is split into its commands by shell_commands(), so that a
     || true after a stop, or a second command after ;, && or |, adds no
     words to the units of the stop before it. A command counts when it
-    always runs, its first word is systemctl, --user is among its options
-    and stop is its verb. Its words are split as bash splits them, and a
-    redirection such as 2>/dev/null and the options are left out. Without
-    --user, systemctl asks the manager of the system, which runs no
-    portal. A command that stops several units shows them all. A stop
-    after && or || runs only depending on how the command before it ends,
-    and does not count. An if around a line is control flow as well, which
-    this does not follow.
+    always runs, its first word is systemctl and --user is among its
+    options; its verb is the first word that is no option. Its words are
+    split as bash splits them, and a redirection such as 2>/dev/null and
+    the options are left out. Without --user, systemctl asks the manager of
+    the system, which runs no portal and no notification daemon. A command
+    that names several units shows them all. A command after && or || runs
+    only depending on how the command before it ends, and does not count.
+    An if around a line is control flow as well, which this does not
+    follow.
     """
     calls = []
     for line in lines:
@@ -6882,9 +6893,14 @@ def stop_calls(lines):
             except ValueError:
                 continue
             rest = [word for word in words[1:] if not word.startswith("-")]
-            if words[:1] == ["systemctl"] and "--user" in words and rest[:1] == ["stop"]:
-                calls.append(rest[1:])
+            if words[:1] == ["systemctl"] and "--user" in words and rest:
+                calls.append((rest[0], rest[1:]))
     return calls
+
+
+def stop_calls(lines):
+    """The units or patterns named by each systemctl --user stop that systemctl_calls() finds in LINES, one list per such command."""
+    return [units for verb, units in systemctl_calls(lines) if verb == "stop"]
 
 
 def check_stop_calls(out_errors):
@@ -7062,6 +7078,183 @@ if user_units is not None:
 for line in portal_stop_errors:
     print(line)
 if portal_stop_errors:
+    errors = True
+
+# ---------------------------------------------------------------------------
+# The notification daemons that every login stops and resets.
+#
+# xfce4-notifyd shows the notifications under XFCE, mako those under niri and
+# Wayfire, and the user units of both declare
+# BusName=org.freedesktop.Notifications. systemd loads only one unit per bus
+# name, and with lingering enabled, xfce4-notifyd.service stays loaded as failed
+# after a logout from XFCE: mako.service was refused in the next session, and no
+# notification arrived. Consequently, install-desktop-environment stops and
+# resets both units before every session starts.
+# ---------------------------------------------------------------------------
+
+
+def check_systemctl_calls(out_errors):
+    """systemctl_calls() tells a reset-failed from a stop, keeps the order of the two, and leaves out a command that runs only depending on the one before it.
+
+    check_notification_daemon_stops rests on it: a reset-failed helps only
+    after the stop of the same unit, whether the two stand in lines of
+    their own or in a single one. A reset-failed without a unit resets
+    every failed unit of the user and shows as one that names none, so that
+    it does not pass for the reset of a certain unit. A systemctl without a
+    verb only lists units, and one without --user asks the manager of the
+    system.
+    """
+    cases = [
+        (["systemctl --user stop probe-a.service 2>/dev/null",
+          "systemctl --user reset-failed probe-a.service 2>/dev/null"],
+         [("stop", ["probe-a.service"]), ("reset-failed", ["probe-a.service"])]),
+        (["systemctl --user reset-failed probe-b.service probe-c.service; systemctl --user stop probe-b.service"],
+         [("reset-failed", ["probe-b.service", "probe-c.service"]), ("stop", ["probe-b.service"])]),
+        (["systemctl --user stop probe-d.service && systemctl --user reset-failed probe-d.service"],
+         [("stop", ["probe-d.service"])]),
+        (["systemctl --user reset-failed"], [("reset-failed", [])]),
+        (["systemctl --user --failed", "systemctl reset-failed probe-e.service"], []),
+    ]
+    for lines, expected in cases:
+        got = systemctl_calls(lines)
+        if got != expected:
+            out_errors.append(f"❌ systemctl_calls() finds {got!r} in the probe lines {lines!r}; expected "
+                              f"{expected!r}.")
+
+
+def check_notification_daemon_stops(all_settings, out_errors):
+    """The login-commands of install-desktop-environment stop the user unit of each notification daemon with a systemctl --user stop that names it alone, and reset it afterwards with systemctl --user reset-failed.
+
+    xfce4-notifyd.service and mako.service both declare
+    BusName=org.freedesktop.Notifications, and systemd refuses a unit for
+    as long as another one with its bus name is loaded: "Two services
+    allocated for the same bus name org.freedesktop.Notifications, refusing
+    operation." xfce4-notifyd exits with status 1 once X is gone, so that
+    its unit fails at every logout from XFCE. With lingering, which
+    configure-lingering enables by default, the user manager outlives the
+    logout and keeps the failed unit loaded: in niri and Wayfire,
+    dbus-broker then asked for mako.service in vain, and no notification
+    arrived until the next reboot, neither one of notify-send nor one of
+    /usr/lib/ditana/notify-desktop. mako ends with status 0 when its
+    compositor goes, but where it crashed or could not read its
+    configuration, mako.service stays failed as well. XFCE gets by even
+    then: the PulseAudio plugin of its panel sends a query to that bus name
+    right at the start of the session, and of the two D-Bus files for the
+    name, dbus-broker takes the one of mako and starts mako.service, whose
+    ExecCondition fails without WAYLAND_DISPLAY. That leaves the unit
+    inactive instead of failed, systemd unloads it, and xfce4-notifyd runs
+    in its own unit as usual. Without that plugin, systemd refuses
+    xfce4-notifyd.service, and the autostart entry of xfce4-notifyd runs
+    the daemon without the unit. With the lines for mako.service, XFCE
+    depends on neither.
+
+    A stop alone does not help: it leaves a failed unit failed, and only
+    reset-failed makes it inactive, whereupon systemd unloads it. A reset
+    alone does nothing to a daemon that still runs, and its unit keeps the
+    bus name. The reset comes after the stop, since a daemon that does not
+    end in time leaves its unit failed by that very stop. Each stop needs a
+    call of its own, for the reason check_portal_stops gives: the desktops
+    are a checklist, and a unit whose package is not installed fails the
+    whole call. reset-failed goes through the units of a call one by one
+    and resets those it finds, so it may name others as well.
+    """
+    setting = next((s for s in all_settings if s.get('name') == 'install-desktop-environment'), {})
+    calls = systemctl_calls(setting.get('login-commands', []))
+    for _, package, unit in NOTIFICATION_DAEMONS:
+        if unit is None:
+            continue
+        stops = [i for i, call in enumerate(calls) if call == ("stop", [unit])]
+        resets = [i for i, (verb, units) in enumerate(calls) if verb == "reset-failed" and unit in units]
+        if not stops:
+            out_errors.append(f"❌ No login-commands line of 'install-desktop-environment' stops {unit} with a "
+                              f"'systemctl --user stop {unit}' that names it alone and always runs, not after && or "
+                              f"||: as long as {package} still runs, the notification daemon of the next desktop "
+                              f"cannot start.")
+        if not resets or stops and resets[-1] < stops[-1]:
+            out_errors.append(f"❌ No login-commands line of 'install-desktop-environment' resets {unit} "
+                              f"{'after its stop ' if stops else ''}with a 'systemctl --user reset-failed {unit}' that "
+                              f"always runs, not after && or ||: once failed, it stays loaded beyond the logout, and "
+                              f"systemd refuses the notification daemon of the next desktop, whose unit has the same "
+                              f"bus name.")
+
+
+def check_notification_daemon_order(all_settings, out_errors):
+    """The login-commands of install-desktop-environment reset xfce4-notifyd.service before they stop mako.service.
+
+    systemctl stop loads a unit that is not loaded. At every login after
+    an XFCE session, xfce4-notifyd.service is still loaded as failed, and
+    until it is reset, systemd refuses mako.service even for a stop. That
+    leaves a warning in the journal, "Failed to put bus name to hashmap",
+    and an error, the same "Two services allocated for the same bus name"
+    that used to go with the missing notifications, though nothing is
+    missing any more. Once it is reset, systemd has unloaded it and loads
+    mako.service without a word. reset-failed loads nothing, so the order
+    of the resets does not matter. NOTIFICATION_DAEMONS lists the daemons
+    in the order meant here.
+    """
+    setting = next((s for s in all_settings if s.get('name') == 'install-desktop-environment'), {})
+    calls = systemctl_calls(setting.get('login-commands', []))
+    daemon_units = [unit for _, _, unit in NOTIFICATION_DAEMONS if unit is not None]
+    for first, second in zip(daemon_units, daemon_units[1:]):
+        resets = [i for i, (verb, units) in enumerate(calls) if verb == "reset-failed" and first in units]
+        stops = [i for i, (verb, units) in enumerate(calls) if verb == "stop" and second in units]
+        if resets and stops and stops[0] < resets[0]:
+            out_errors.append(f"❌ The login-commands of 'install-desktop-environment' stop {second} before they reset "
+                              f"{first}: where {first} is still loaded as failed from the session before, systemd "
+                              f"refuses {second} even for the stop and writes that to the journal as an error.")
+
+
+def check_notification_daemon_settings(all_settings, out_errors):
+    """install-xfce still installs xfce4-notifyd, install-niri-or-wayfire mako, and install-cosmic cosmic-notifications.
+
+    The login-commands name the units of the daemons these settings bring.
+    Should niri and Wayfire get another one, such as swaync or dunst, its
+    unit would declare the same bus name, and the change of desktop would
+    fail again, while the line for mako.service went on stopping nothing
+    without a word. The new daemon belongs in NOTIFICATION_DAEMONS then,
+    and check_notification_daemon_stops asks for its lines.
+    """
+    by_name = {setting.get('name'): setting for setting in all_settings}
+    for name, package, _ in NOTIFICATION_DAEMONS:
+        if package not in by_name.get(name, {}).get('arch-packages', []):
+            out_errors.append(f"❌ '{name}' no longer installs {package}: the notification daemon in its place belongs "
+                              f"in NOTIFICATION_DAEMONS, and its user unit in the login-commands of "
+                              f"'install-desktop-environment'.")
+
+
+def check_notification_daemon_units(units, out_errors):
+    """In the repositories, xfce4-notifyd installs xfce4-notifyd.service and mako installs mako.service, each as its only user unit, and cosmic-notifications installs none.
+
+    The login-commands stop and reset the units by these names, and after a
+    rename upstream they would do so in vain and without a word, since
+    their stderr goes to /dev/null. A further unit of one of the daemons
+    may declare the bus name as well and then needs lines of its own. So
+    does one of cosmic-notifications, should it get one: cosmic-session
+    starts that daemon itself so far, and nothing of it stays loaded after
+    a logout. UNITS is what check_no_extract() returns.
+    """
+    for _, package, unit in NOTIFICATION_DAEMONS:
+        if unit is not None and unit not in units[package]:
+            out_errors.append(f"❌ {package} no longer installs {USER_UNIT_DIR}{unit} in the repositories, or is gone "
+                              f"from them: the login-commands lines of 'install-desktop-environment' that stop and "
+                              f"reset it do nothing.")
+        for other in sorted(units[package] - {unit}):
+            out_errors.append(f"❌ {package} installs {USER_UNIT_DIR}{other} in the repositories: where that unit "
+                              f"declares BusName=org.freedesktop.Notifications, 'install-desktop-environment' has to "
+                              f"stop and reset it at login, as it does the units in NOTIFICATION_DAEMONS.")
+
+
+print("🔍 Checking that every login stops and resets the notification daemons...")
+notification_errors = []
+check_systemctl_calls(notification_errors)
+check_notification_daemon_stops(settings, notification_errors)
+check_notification_daemon_order(settings, notification_errors)
+check_notification_daemon_settings(settings, notification_errors)
+if user_units is not None:
+    check_notification_daemon_units(user_units, notification_errors)
+for line in notification_errors:
+    print(line)
+if notification_errors:
     errors = True
 
 # ---------------------------------------------------------------------------
